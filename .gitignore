@@ -1,0 +1,34 @@
+# Local SQLite database and WAL files (contains pairing token & captured APIs)
+forge.db
+forge.db-wal
+forge.db-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Captured HAR traces (may contain session data)
+*.har
+
+# Generated plugin exports
+exported_plugin/
+export/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Node / Editor / OS artifacts
+node_modules/
+.env
+.DS_Store
+Thumbs.db
+
+.agents/
+exported_plugin/
+__pycache__/
+*.db*

@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Ghost Sniffer",
+  "version": "0.1.0",
+  "description": "Passive API sniffer + same-origin replay bridge for a local MCP server (dev tool).",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "storage",
+    "scripting",
+    "alarms",
+    "activeTab"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Ghost Sniffer",
+    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  }
+}

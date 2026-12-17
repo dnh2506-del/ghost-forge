@@ -1,0 +1,335 @@
+// background.js — MV3 service worker. WebSocket tới ws_bridge.py, định tuyến replay vào đúng tab.
+'use strict';
+
+importScripts('safety_guard.js');
+const { SNIFF_TTL_MS, TTL_ALARM_PREFIX, isHardBlocked, ttlAlarmName, isExpired } = GhostSafety;
+
+const DEFAULTS = { token: '', wsUrl: 'ws://127.0.0.1:8765', origins: {} };   // origins: { "https://x.com": {allowUnsafe:false, expiresAt:0} }
+let cfgCache = null;
+const getCfg = async () => cfgCache || (cfgCache = await chrome.storage.local.get(DEFAULTS));
+
+let ws = null, authed = false, authTimer = null, pingTimer = null, retryTimer = null, backoff = 1000, badTokenFor = null;
+const outbox = [];                                       // đệm nhỏ khi chưa AUTH_OK
+let tabsLock = Promise.resolve();
+let scriptsLock = Promise.resolve();
+
+const setStatus = (status) => { try { chrome.storage.session.set({ status }); } catch (_) {} };
+const isLoopbackWs = (s) => { if (typeof s !== 'string') return false; try { const u = new URL(s); return u.protocol === 'ws:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'); } catch (_) { return false; } };
+const patternOf = (origin) => { const u = new URL(origin); return u.protocol + '//' + u.hostname + '/*'; };   // match pattern không có port
+const isOrigin = (s) => { try { return typeof s === 'string' && new URL(s).origin === s; } catch (_) { return false; } };
+
+// ------------------------------------------------------------------ WebSocket
+function sendWS(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN && authed) { ws.send(JSON.stringify(obj)); return true; }
+  return false;
+}
+function clearTimers() { clearTimeout(authTimer); clearInterval(pingTimer); authTimer = pingTimer = null; }
+function scheduleReconnect() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connect, backoff + Math.random() * 500);
+  backoff = Math.min(backoff * 2, 30000);
+}
+function startPing() {
+  clearInterval(pingTimer);
+  pingTimer = setInterval(() => {                         // 20s: giữ service worker sống (Chrome 116+)
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'PING' }));
+  }, 20000);
+}
+function flushOutbox() { while (outbox.length && sendWS(outbox[0])) outbox.shift(); }
+
+async function connect() {
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+  const c = await getCfg();
+  if (!c.token) return setStatus('no_token');
+  if (!isLoopbackWs(c.wsUrl)) return setStatus('bad_url');          // chỉ cho phép loopback
+  if (badTokenFor === c.token) return;
+  let sock;
+  try { sock = new WebSocket(c.wsUrl); } catch (_) { return setStatus('bad_url'); }
+  ws = sock; authed = false;
+  setStatus('connecting');
+  sock.onopen = () => {
+    sock.send(JSON.stringify({ type: 'AUTH', token: c.token }));
+    authTimer = setTimeout(() => { if (!authed) { try { sock.close(); } catch (_) {} } }, 5000);
+  };
+  sock.onmessage = (ev) => onServerMessage(ev);
+  sock.onerror = () => {};
+  sock.onclose = (ev) => {
+    if (ws !== sock) return;
+    ws = null; authed = false; clearTimers();
+    if (ev.code === 4401) { badTokenFor = c.token; setStatus('bad_token'); return; }
+    setStatus('disconnected');
+    scheduleReconnect();
+  };
+}
+
+function onServerMessage(ev) {
+  let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+  if (!m || typeof m.type !== 'string') return;
+  if (m.type === 'AUTH_OK') {
+    authed = true; clearTimeout(authTimer); backoff = 1000;
+    startPing(); flushOutbox(); setStatus('connected');
+  } else if (!authed) {
+    return;                                               // trước AUTH_OK bỏ qua mọi thứ khác
+  } else if (m.type === 'CAPTURED_ACK') {
+    noteAck(m);
+  } else if (m.type === 'REPLAY_FETCH') {
+    handleReplay(m);
+  }                                                       // PONG: không cần làm gì
+}
+
+async function noteAck(m) {
+  if (!m.endpoint_id) return;
+  const { acks = {} } = await chrome.storage.session.get('acks');
+  acks[m.endpoint_id] = { path: String(m.path_template || ''), status: String(m.drift_status || 'OK'), score: +m.drift_score || 0 };
+  const ids = Object.keys(acks);
+  if (ids.length > 200) delete acks[ids[0]];
+  await chrome.storage.session.set({ acks });
+  const all = Object.values(acks);
+  const worst = all.some((a) => a.status === 'BROKEN') ? 'BROKEN' : all.some((a) => a.status === 'DRIFTING') ? 'DRIFTING' : 'OK';
+  chrome.action.setBadgeText({ text: worst === 'BROKEN' ? '!' : worst === 'DRIFTING' ? '~' : '' });
+  chrome.action.setBadgeBackgroundColor({ color: worst === 'BROKEN' ? '#d93025' : '#f9ab00' });
+}
+
+// ------------------------------------------------------------------ registry tab (storage.session, sống sót khi SW bị tắt)
+function withTabs(fn) {
+  tabsLock = tabsLock.then(async () => {
+    const { tabs = {} } = await chrome.storage.session.get('tabs');
+    fn(tabs);
+    await chrome.storage.session.set({ tabs });
+  }).catch(() => {});
+  return tabsLock;
+}
+const registerTab = (id, origin) => withTabs((t) => { t[id] = { origin, ts: Date.now() }; });
+const dropTab = (id) => withTabs((t) => { delete t[id]; });
+const dropOriginTabs = (origin) => withTabs((t) => {
+  for (const [id, info] of Object.entries(t)) {
+    if (info && info.origin === origin) delete t[id];
+  }
+});
+
+async function removeUnusedPermission(origin, remainingOrigins) {
+  let targetPat;
+  try { targetPat = patternOf(origin); } catch (_) { return; }
+  for (const other of Object.keys(remainingOrigins)) {
+    try { if (patternOf(other) === targetPat) return; } catch (_) {}
+  }
+  try { await chrome.permissions.remove({ origins: [targetPat] }); } catch (_) {}
+}
+
+async function disarmOrigin(origin) {
+  try { await chrome.alarms.clear(ttlAlarmName(origin)); } catch (_) {}
+  const cur = await chrome.storage.local.get(DEFAULTS);
+  const origins = Object.assign({}, cur.origins);
+  if (origins[origin]) {
+    delete origins[origin];
+    cfgCache = null;
+    await chrome.storage.local.set({ origins });
+    await removeUnusedPermission(origin, origins);
+    await dropOriginTabs(origin);
+    await syncScripts();
+  }
+}
+
+async function pruneAndSyncAlarms() {
+  const cur = await chrome.storage.local.get(DEFAULTS);
+  const origins = Object.assign({}, cur.origins);
+  const now = Date.now();
+  const removed = [];
+  let changed = false;
+
+  for (const [origin, site] of Object.entries(origins)) {
+    if (!isOrigin(origin) || isHardBlocked(origin) || isExpired(site, now)) {
+      delete origins[origin];
+      removed.push(origin);
+      changed = true;
+    } else if (typeof site.expiresAt !== 'number') {
+      origins[origin] = Object.assign({}, site, { expiresAt: now + SNIFF_TTL_MS });
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    cfgCache = null;
+    await chrome.storage.local.set({ origins });
+    for (const o of removed) {
+      try { await chrome.alarms.clear(ttlAlarmName(o)); } catch (_) {}
+      await removeUnusedPermission(o, origins);
+      await dropOriginTabs(o);
+    }
+  }
+
+  try {
+    const alarms = await chrome.alarms.getAll();
+    const existingByName = new Map(alarms.map((a) => [a.name, a]));
+    for (const a of alarms) {
+      if (a.name.startsWith(TTL_ALARM_PREFIX)) {
+        const o = a.name.slice(TTL_ALARM_PREFIX.length);
+        if (!origins[o]) await chrome.alarms.clear(a.name);
+      }
+    }
+    for (const [origin, site] of Object.entries(origins)) {
+      const name = ttlAlarmName(origin);
+      const ex = existingByName.get(name);
+      if (!ex || Math.abs((ex.scheduledTime || 0) - site.expiresAt) > 2000) {
+        chrome.alarms.create(name, { when: site.expiresAt });
+      }
+    }
+  } catch (_) {}
+}
+
+async function waitForHello(tabId, since) {
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const { tabs = {} } = await chrome.storage.session.get('tabs');
+    if (tabs[tabId] && tabs[tabId].ts > since) return true;
+  }
+  return false;
+}
+async function pickTab(origin) {
+  const { tabs = {} } = await chrome.storage.session.get('tabs');
+  const cands = Object.entries(tabs).filter(([, v]) => v.origin === origin).sort((a, b) => b[1].ts - a[1].ts);
+  for (const [id] of cands) {
+    try {
+      const t = await chrome.tabs.get(+id);
+      if (t.url) { let o = null; try { o = new URL(t.url).origin; } catch (_) {} if (o !== origin) { await dropTab(+id); continue; } }
+      if (t.discarded) {
+        const since = Date.now();
+        await chrome.tabs.reload(t.id);
+        if (await waitForHello(t.id, since)) return t;
+        continue;
+      }
+      return t;
+    } catch (_) { await dropTab(+id); }
+  }
+  return null;
+}
+
+// ------------------------------------------------------------------ replay: server -> extension -> tab (MAIN world)
+async function handleReplay(m) {
+  if (typeof m.req_id !== 'string') return;
+  const reply = (status, body, error) => sendWS({ type: 'REPLAY_RESULT', req_id: m.req_id, status, body, error });
+  try {
+    const r = await routeReplay(m);
+    reply(r.status, r.body, r.error);
+  } catch (e) { reply(0, null, 'bg_error: ' + (e && e.message || e)); }
+}
+const fail = (error) => ({ status: 0, body: null, error });
+
+async function routeReplay(m) {
+  if (!isOrigin(m.origin)) return fail('bad_origin');
+  if (isHardBlocked(m.origin)) return fail('hard_blocked_origin');
+  const c = await getCfg();
+  const site = c.origins[m.origin];
+  if (!site) return fail('origin_not_allowed');                    // người dùng chưa bật site này
+  if (isExpired(site)) { await disarmOrigin(m.origin); return fail('origin_expired'); }
+  let u; try { u = new URL(m.url); } catch (_) { return fail('bad_url'); }
+  if (isHardBlocked(u.href)) return fail('hard_blocked_origin');
+  if (u.origin !== m.origin) return fail('cross_origin');
+  const method = String(m.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && !site.allowUnsafe) return fail('unsafe_method_blocked');
+  if (m.body != null && JSON.stringify(m.body).length > 256 * 1024) return fail('body_too_large');
+
+  const tab = await pickTab(m.origin);
+  if (!tab) return fail('no_tab_for_origin');
+  let res;
+  try {
+    res = await chrome.tabs.sendMessage(tab.id,
+      { __gs: 'replay', msg: { req_id: m.req_id, url: u.href, method, headers: m.headers || {}, body: m.body == null ? null : m.body, via: m.via } },
+      { frameId: 0 });
+  } catch (e) { return fail('tab_unreachable: ' + (e && e.message || e)); }
+  if (!res) return fail('no_response_from_tab');
+  return { status: res.status | 0, body: res.body === undefined ? null : res.body, error: res.error || null };
+}
+
+// ------------------------------------------------------------------ sniff: content -> server
+async function onCaptured(m, sender) {
+  if (!m || typeof m !== 'object' || !sender || !sender.url || sender.frameId !== 0) return;
+  let origin; try { origin = new URL(sender.url).origin; } catch (_) { return; }
+  if (isHardBlocked(origin) || (m.url && isHardBlocked(m.url))) return;
+  const c = await getCfg();
+  const site = c.origins[origin];
+  if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return; }
+  const out = {
+    type: 'CAPTURED_API',
+    method: String(m.method || 'GET'),
+    url: String(m.url || ''),
+    status: m.status | 0,
+    req_body: m.req_body === undefined ? null : m.req_body,
+    res_body: m.res_body === undefined ? null : m.res_body,
+    unreplayable: !!m.unreplayable
+  };
+  if (m.req_headers && typeof m.req_headers === 'object') out.req_headers = m.req_headers;   // chỉ header an toàn (đã lọc ở page_hook)
+  if (!sendWS(out)) { outbox.push(out); if (outbox.length > 50) outbox.shift(); }
+}
+
+async function onHello(sender) {
+  if (!sender || !sender.tab || sender.frameId !== 0 || !sender.url) return { sniff: false };
+  let origin; try { origin = new URL(sender.url).origin; } catch (_) { return { sniff: false }; }   // không tin origin do content tự khai
+  if (isHardBlocked(origin)) return { sniff: false };
+  const site = (await getCfg()).origins[origin];
+  if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return { sniff: false }; }
+  await registerTab(sender.tab.id, origin);
+  return { sniff: true, allowUnsafe: !!site.allowUnsafe };
+}
+
+chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
+  if (!req || !req.__gs) return;
+  if (req.__gs === 'hello') { onHello(sender).then(sendResponse, () => sendResponse({ sniff: false })); return true; }
+  if (req.__gs === 'captured') { onCaptured(req.msg, sender); }
+});
+
+// ------------------------------------------------------------------ chỉ inject hook vào site người dùng đã bật (tuần tự hóa để tránh Duplicate script ID)
+function syncScripts() {
+  scriptsLock = scriptsLock.then(syncScriptsImpl).catch(() => {});
+  return scriptsLock;
+}
+
+async function syncScriptsImpl() {
+  try {
+    const c = await getCfg();
+    const now = Date.now();
+    const matches = [];
+    for (const [o, site] of Object.entries(c.origins)) {
+      if (isHardBlocked(o) || isExpired(site, now)) continue;
+      try { const p = patternOf(o); if (await chrome.permissions.contains({ origins: [p] })) matches.push(p); } catch (_) {}
+    }
+    const unique = Array.from(new Set(matches));
+    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: ['gs-main', 'gs-iso'] });
+    if (!unique.length) {
+      if (existing.length) await chrome.scripting.unregisterContentScripts({ ids: existing.map((s) => s.id) });
+      return;
+    }
+    const base = { matches: unique, runAt: 'document_start', allFrames: false, persistAcrossSessions: true };
+    const defs = [
+      Object.assign({ id: 'gs-main', js: ['page_hook.js'], world: 'MAIN' }, base),
+      Object.assign({ id: 'gs-iso', js: ['content.js'], world: 'ISOLATED' }, base)
+    ];
+    const have = new Set(existing.map((s) => s.id));
+    const toReg = defs.filter((d) => !have.has(d.id)), toUpd = defs.filter((d) => have.has(d.id));
+    if (toReg.length) await chrome.scripting.registerContentScripts(toReg);
+    if (toUpd.length) await chrome.scripting.updateContentScripts(toUpd);
+  } catch (e) { setStatus('script_sync_error: ' + (e && e.message || e)); }
+}
+
+// ------------------------------------------------------------------ listeners đăng ký đồng bộ ở top-level (bắt buộc với MV3)
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area !== 'local') return;
+  cfgCache = null;
+  if (ch.origins) { pruneAndSyncAlarms().then(syncScripts); }
+  if (ch.token || ch.wsUrl) {
+    badTokenFor = null; backoff = 1000;
+    if (ws) { try { ws.close(1000); } catch (_) {} }
+    connect();
+  }
+});
+chrome.tabs.onRemoved.addListener((id) => { dropTab(id); });
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === 'gs-keep') { pruneAndSyncAlarms(); connect(); }
+  else if (a.name.startsWith(TTL_ALARM_PREFIX)) { disarmOrigin(a.name.slice(TTL_ALARM_PREFIX.length)); }
+});
+chrome.runtime.onInstalled.addListener(() => { pruneAndSyncAlarms().then(syncScripts); connect(); });
+chrome.runtime.onStartup.addListener(() => { pruneAndSyncAlarms().then(syncScripts); connect(); });
+
+chrome.alarms.create('gs-keep', { periodInMinutes: 0.5 });   // đánh thức SW + reconnect nếu rớt
+pruneAndSyncAlarms().then(syncScripts);
+connect();

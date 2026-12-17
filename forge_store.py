@@ -1,0 +1,611 @@
+"""Shared SQLite persistence and lossless serialization for sniffer_core v3 state.
+
+Imports sniffer_core directly without modifying or duplicating its algorithms.
+Losslessly serializes S (including map_n, map_val, keykind), DriftMonitor,
+PII-safe skeletons, unreplayable flags, and drift history in SQLite (forge.db).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sniffer_core import DriftMonitor, S, kind, optional, to_json_schema
+
+DEFAULT_DB_PATH = "forge.db"
+
+_SENSITIVE_HEADER_EXACT = frozenset({
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-session-token",
+    "x-secret-key",
+    "api-key",
+    "apikey",
+})
+
+_SENSITIVE_KEY_RX = re.compile(
+    r"(auth|token|cookie|secret|session|passwd|password|credential|api[-_]?key|csrf|xsrf|sig|signature|jwt)",
+    re.I,
+)
+
+_SAFE_HEADER_ALLOW = frozenset({
+    "accept",
+    "accept-language",
+    "content-type",
+    "x-requested-with",
+})
+
+
+def strip_sensitive_headers(headers: dict[str, Any] | list[dict[str, Any]] | None) -> dict[str, str]:
+    """Return a sanitized dict of non-sensitive request headers."""
+    if not headers:
+        return {}
+    items: list[tuple[str, str]] = []
+    if isinstance(headers, list):
+        for entry in headers:
+            if isinstance(entry, dict) and "name" in entry:
+                items.append((str(entry["name"]), str(entry.get("value", ""))))
+    elif isinstance(headers, dict):
+        items = [(str(k), str(v)) for k, v in headers.items()]
+
+    clean: dict[str, str] = {}
+    for k, v in items:
+        kl = k.strip().lower()
+        if not kl or kl.startswith(":"):
+            continue
+        if kl in _SENSITIVE_HEADER_EXACT or _SENSITIVE_KEY_RX.search(kl):
+            continue
+        if kl in _SAFE_HEADER_ALLOW or kl.startswith("x-"):
+            clean[kl] = v[:256]
+    return clean
+
+
+def strip_sensitive_query(query: dict[str, Any] | None) -> dict[str, Any]:
+    """Remove secret-looking query parameters before schema learning."""
+    if not query:
+        return {}
+    return {
+        str(k): v
+        for k, v in query.items()
+        if not _SENSITIVE_KEY_RX.search(str(k))
+    }
+
+
+def make_endpoint_id(host: str, method: str, path_template: str) -> str:
+    """Deterministic short ID for an endpoint."""
+    raw = f"{host.lower()}|{method.upper()}|{path_template}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:12]
+
+
+# ================= LOSSLESS SERIALIZATION FOR sniffer_core v3 =================
+
+def serialize_S(s: S | None) -> dict[str, Any] | None:
+    if s is None:
+        return None
+    out: dict[str, Any] = {
+        "n": s.n,
+        "types": dict(s.types),
+        "fields": {k: serialize_S(v) for k, v in s.fields.items()},
+        "elem": serialize_S(s.elem),
+        "empty": s.empty,
+        "fmt": dict(s.fmt),
+        "vals": sorted(s.vals),
+        "map_n": int(getattr(s, "map_n", 0)),
+        "map_val": serialize_S(getattr(s, "map_val", None)),
+        "keykind": dict(getattr(s, "keykind", {})),
+    }
+    return out
+
+
+def deserialize_S(data: dict[str, Any] | None) -> S | None:
+    if not data:
+        return None
+    s = S()
+    s.n = int(data.get("n", 0))
+    s.types = Counter({str(k): int(v) for k, v in data.get("types", {}).items()})
+    s.fields = {
+        str(k): deserialize_S(v)
+        for k, v in data.get("fields", {}).items()
+        if v is not None
+    }
+    s.elem = deserialize_S(data.get("elem"))
+    s.empty = int(data.get("empty", 0))
+    s.fmt = Counter({str(k): int(v) for k, v in data.get("fmt", {}).items()})
+    s.vals = set(data.get("vals", []))
+    if hasattr(s, "map_n"):
+        s.map_n = int(data.get("map_n", 0))
+    if hasattr(s, "map_val"):
+        s.map_val = deserialize_S(data.get("map_val"))
+    if hasattr(s, "keykind"):
+        s.keykind = Counter({str(k): int(v) for k, v in data.get("keykind", {}).items()})
+    return s
+
+
+def merge_S(dst: S, src: S) -> S:
+    """Merge accumulator src into dst in-place while preserving sniffer_core v3 invariants."""
+    dst.n += src.n
+    dst.types.update(src.types)
+    dst.empty += src.empty
+    dst.fmt.update(src.fmt)
+    if len(dst.vals) <= 12:
+        for v in src.vals:
+            if len(dst.vals) <= 12:
+                dst.vals.add(v)
+            else:
+                break
+    for k, child in src.fields.items():
+        if k in dst.fields:
+            merge_S(dst.fields[k], child)
+        else:
+            dst.fields[k] = deserialize_S(serialize_S(child))
+    if src.elem is not None:
+        if dst.elem is None:
+            dst.elem = deserialize_S(serialize_S(src.elem))
+        else:
+            merge_S(dst.elem, src.elem)
+    if hasattr(dst, "map_n") and hasattr(src, "map_n"):
+        dst.map_n += src.map_n
+    if hasattr(dst, "keykind") and hasattr(src, "keykind"):
+        dst.keykind.update(src.keykind)
+    src_mv = getattr(src, "map_val", None)
+    if src_mv is not None and hasattr(dst, "map_val"):
+        if dst.map_val is None:
+            dst.map_val = deserialize_S(serialize_S(src_mv))
+        else:
+            merge_S(dst.map_val, src_mv)
+    return dst
+
+
+def serialize_drift(m: DriftMonitor | None) -> dict[str, Any]:
+    if m is None:
+        m = DriftMonitor()
+    return {
+        "a": m.a,
+        "ewma": m.ewma,
+        "recent": [bool(x) for x in m.recent],
+    }
+
+
+def deserialize_drift(data: dict[str, Any] | None) -> DriftMonitor:
+    if not data:
+        return DriftMonitor()
+    m = DriftMonitor(alpha=float(data.get("a", 0.3)))
+    m.ewma = float(data.get("ewma", 0.0))
+    m.recent = [bool(x) for x in data.get("recent", [])][-5:]
+    return m
+
+
+def export_json_schema(s: S | None) -> dict[str, Any] | None:
+    """Delegate directly to sniffer_core.to_json_schema(s)."""
+    if s is None or s.n == 0:
+        return None
+    return to_json_schema(s)
+
+
+def summarize_S(s: S | None, max_depth: int = 4) -> Any:
+    """Human- and LLM-readable compact summary of an S accumulator (zero PII)."""
+    if s is None or s.n == 0:
+        return "unknown"
+    ts, nullable = kind(s)
+    if max_depth <= 0:
+        t_label = "|".join(sorted(ts)) or "null"
+        return f"{t_label}?" if nullable else t_label
+
+    if ts == {"obj"}:
+        map_n = int(getattr(s, "map_n", 0))
+        mv = getattr(s, "map_val", None)
+        if mv is not None and map_n * 2 > s.types["obj"]:
+            return {"<key>": summarize_S(mv, max_depth - 1)}
+        out: dict[str, Any] = {}
+        for k, child in sorted(s.fields.items()):
+            opt_flag = "?" if optional(s, k) else ""
+            out[f"{k}{opt_flag}"] = summarize_S(child, max_depth - 1)
+        return {"_nullable": True, "fields": out} if nullable else out
+
+    if ts == {"arr"}:
+        elem_desc = summarize_S(s.elem, max_depth - 1) if s.elem else "unknown"
+        return [elem_desc]
+
+    if ts == {"str"}:
+        fmt_label = "str"
+        if s.fmt:
+            top, c = s.fmt.most_common(1)[0]
+            tot = sum(s.fmt.values())
+            if top != "plain" and tot > 0 and c / tot >= 0.95:
+                fmt_label = f"str:{top}"
+        if len(s.vals) <= 8 and s.types["str"] >= 10:
+            fmt_label += f" enum({len(s.vals)})"
+        return f"{fmt_label}|null" if nullable else fmt_label
+
+    t_label = "|".join(sorted(ts)) or "null"
+    return f"{t_label}|null" if nullable else t_label
+
+
+# ================= DATA MODEL & SQLITE STORE =================
+
+@dataclass
+class EndpointRecord:
+    id: str
+    host: str
+    method: str
+    path_template: str
+    sample_paths: list[str]
+    req_headers: dict[str, str]
+    query_schema: S | None
+    req_body_schema: S | None
+    res_schema: S | None
+    res_skeleton: Any
+    status_codes: list[int]
+    hit_count: int
+    unreplayable: bool
+    drift_monitor: DriftMonitor
+    drift_status: str
+    last_drift_score: float
+    first_seen: float
+    last_seen: float
+
+    def path_params(self) -> list[str]:
+        base_path = self.path_template.split("#", 1)[0]
+        return re.findall(r"\{([a-zA-Z0-9_]+)\}", base_path)
+
+
+class ForgeStore:
+    """Thread-safe / single-process SQLite storage for compiled API schemas."""
+
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS endpoints (
+                    id TEXT PRIMARY KEY,
+                    host TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path_template TEXT NOT NULL,
+                    sample_paths_json TEXT NOT NULL DEFAULT '[]',
+                    req_headers_json TEXT NOT NULL DEFAULT '{}',
+                    query_schema_json TEXT,
+                    req_body_schema_json TEXT,
+                    res_schema_json TEXT,
+                    res_skeleton_json TEXT,
+                    status_codes_json TEXT NOT NULL DEFAULT '[]',
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    unreplayable INTEGER NOT NULL DEFAULT 0,
+                    drift_state_json TEXT NOT NULL,
+                    drift_status TEXT NOT NULL DEFAULT 'OK',
+                    last_drift_score REAL NOT NULL DEFAULT 0.0,
+                    first_seen REAL NOT NULL,
+                    last_seen REAL NOT NULL,
+                    UNIQUE(host, method, path_template)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_endpoints_host_method
+                    ON endpoints(host, method);
+
+                CREATE TABLE IF NOT EXISTS drift_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    endpoint_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    http_status INTEGER,
+                    drift_score REAL NOT NULL,
+                    drift_status TEXT NOT NULL,
+                    violations_json TEXT NOT NULL DEFAULT '[]',
+                    note TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY(endpoint_id) REFERENCES endpoints(id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_drift_events_ep
+                    ON drift_events(endpoint_id, ts DESC);
+                """
+            )
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(endpoints)").fetchall()
+            }
+            if "unreplayable" not in cols:
+                conn.execute(
+                    "ALTER TABLE endpoints ADD COLUMN unreplayable INTEGER NOT NULL DEFAULT 0"
+                )
+
+    def get_or_create_pairing_token(self, override: str | None = None) -> str:
+        """Return pairing token from override/env or persistent SQLite meta."""
+        if override:
+            return override
+        env_tok = os.environ.get("FORGE_PAIRING_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'pairing_token'"
+            ).fetchone()
+            if row:
+                return str(row["value"])
+            tok = secrets.token_urlsafe(32)
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('pairing_token', ?)",
+                (tok,),
+            )
+            return tok
+
+    def _row_to_record(self, row: sqlite3.Row) -> EndpointRecord:
+        return EndpointRecord(
+            id=row["id"],
+            host=row["host"],
+            method=row["method"],
+            path_template=row["path_template"],
+            sample_paths=json.loads(row["sample_paths_json"] or "[]"),
+            req_headers=json.loads(row["req_headers_json"] or "{}"),
+            query_schema=deserialize_S(
+                json.loads(row["query_schema_json"]) if row["query_schema_json"] else None
+            ),
+            req_body_schema=deserialize_S(
+                json.loads(row["req_body_schema_json"]) if row["req_body_schema_json"] else None
+            ),
+            res_schema=deserialize_S(
+                json.loads(row["res_schema_json"]) if row["res_schema_json"] else None
+            ),
+            res_skeleton=json.loads(row["res_skeleton_json"]) if row["res_skeleton_json"] else None,
+            status_codes=json.loads(row["status_codes_json"] or "[]"),
+            hit_count=int(row["hit_count"]),
+            unreplayable=bool(row["unreplayable"]),
+            drift_monitor=deserialize_drift(json.loads(row["drift_state_json"])),
+            drift_status=row["drift_status"],
+            last_drift_score=float(row["last_drift_score"]),
+            first_seen=float(row["first_seen"]),
+            last_seen=float(row["last_seen"]),
+        )
+
+    def upsert_endpoint(
+        self,
+        *,
+        host: str,
+        method: str,
+        path_template: str,
+        sample_paths: list[str] | None = None,
+        req_headers: dict[str, str] | None = None,
+        query_schema: S | None = None,
+        req_body_schema: S | None = None,
+        res_schema: S | None = None,
+        res_skeleton: Any = None,
+        status_codes: list[int] | None = None,
+        hits: int = 1,
+        unreplayable: bool = False,
+        drift_monitor: DriftMonitor | None = None,
+        drift_status: str | None = None,
+        last_drift_score: float | None = None,
+        merge_existing: bool = True,
+    ) -> EndpointRecord:
+        host = host.lower().strip()
+        method = method.upper().strip()
+        ep_id = make_endpoint_id(host, method, path_template)
+        now = time.time()
+
+        existing = self.get_endpoint(ep_id)
+        if existing and merge_existing:
+            merged_samples = list(dict.fromkeys((existing.sample_paths + (sample_paths or []))))[:5]
+            merged_headers = dict(existing.req_headers)
+            if req_headers:
+                merged_headers.update(strip_sensitive_headers(req_headers))
+
+            q_acc = existing.query_schema
+            if query_schema is not None:
+                q_acc = merge_S(q_acc, query_schema) if q_acc is not None else query_schema
+
+            rb_acc = existing.req_body_schema
+            if req_body_schema is not None:
+                rb_acc = merge_S(rb_acc, req_body_schema) if rb_acc is not None else req_body_schema
+
+            rs_acc = existing.res_schema
+            if res_schema is not None:
+                rs_acc = merge_S(rs_acc, res_schema) if rs_acc is not None else res_schema
+
+            merged_codes = sorted(set(existing.status_codes) | set(status_codes or []))
+            dm = drift_monitor if drift_monitor is not None else existing.drift_monitor
+            d_status = drift_status if drift_status is not None else existing.drift_status
+            d_score = last_drift_score if last_drift_score is not None else existing.last_drift_score
+            skel = res_skeleton if res_skeleton is not None else existing.res_skeleton
+            total_hits = existing.hit_count + hits
+            is_unreplayable = existing.unreplayable or bool(unreplayable)
+            first_seen = existing.first_seen
+        else:
+            merged_samples = list(dict.fromkeys(sample_paths or []))[:5]
+            merged_headers = strip_sensitive_headers(req_headers or {})
+            q_acc = query_schema
+            rb_acc = req_body_schema
+            rs_acc = res_schema
+            merged_codes = sorted(set(status_codes or []))
+            dm = drift_monitor if drift_monitor is not None else DriftMonitor()
+            d_status = drift_status or "OK"
+            d_score = float(last_drift_score or 0.0)
+            skel = res_skeleton
+            total_hits = hits
+            is_unreplayable = bool(unreplayable)
+            first_seen = now
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO endpoints (
+                    id, host, method, path_template, sample_paths_json, req_headers_json,
+                    query_schema_json, req_body_schema_json, res_schema_json, res_skeleton_json,
+                    status_codes_json, hit_count, unreplayable, drift_state_json, drift_status,
+                    last_drift_score, first_seen, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    sample_paths_json=excluded.sample_paths_json,
+                    req_headers_json=excluded.req_headers_json,
+                    query_schema_json=excluded.query_schema_json,
+                    req_body_schema_json=excluded.req_body_schema_json,
+                    res_schema_json=excluded.res_schema_json,
+                    res_skeleton_json=excluded.res_skeleton_json,
+                    status_codes_json=excluded.status_codes_json,
+                    hit_count=excluded.hit_count,
+                    unreplayable=excluded.unreplayable,
+                    drift_state_json=excluded.drift_state_json,
+                    drift_status=excluded.drift_status,
+                    last_drift_score=excluded.last_drift_score,
+                    last_seen=excluded.last_seen
+                """,
+                (
+                    ep_id,
+                    host,
+                    method,
+                    path_template,
+                    json.dumps(merged_samples),
+                    json.dumps(merged_headers),
+                    json.dumps(serialize_S(q_acc)) if q_acc else None,
+                    json.dumps(serialize_S(rb_acc)) if rb_acc else None,
+                    json.dumps(serialize_S(rs_acc)) if rs_acc else None,
+                    json.dumps(skel) if skel is not None else None,
+                    json.dumps(merged_codes),
+                    total_hits,
+                    1 if is_unreplayable else 0,
+                    json.dumps(serialize_drift(dm)),
+                    d_status,
+                    d_score,
+                    first_seen,
+                    now,
+                ),
+            )
+        rec = self.get_endpoint(ep_id)
+        assert rec is not None
+        return rec
+
+    def get_endpoint(self, endpoint_id: str) -> EndpointRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM endpoints WHERE id = ?", (endpoint_id,)
+            ).fetchone()
+            return self._row_to_record(row) if row else None
+
+    def list_endpoints(
+        self,
+        *,
+        host: str | None = None,
+        method: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+    ) -> list[EndpointRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if host:
+            clauses.append("host LIKE ?")
+            params.append(f"%{host.lower()}%")
+        if method:
+            clauses.append("method = ?")
+            params.append(method.upper())
+        if search:
+            clauses.append("(path_template LIKE ? OR host LIKE ?)")
+            params.extend([f"%{search}%", f"%{search}%"])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM endpoints {where} ORDER BY hit_count DESC, last_seen DESC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_record(r) for r in rows]
+
+    def list_hosts(self) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT host FROM endpoints ORDER BY host ASC"
+            ).fetchall()
+            return [str(r["host"]) for r in rows]
+
+    def record_drift_event(
+        self,
+        *,
+        endpoint_id: str,
+        http_status: int | None,
+        drift_score: float,
+        drift_status: str,
+        violations: list[Any],
+        drift_monitor: DriftMonitor,
+        note: str = "",
+    ) -> None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO drift_events (
+                    endpoint_id, ts, http_status, drift_score, drift_status, violations_json, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    endpoint_id,
+                    now,
+                    http_status,
+                    float(drift_score),
+                    drift_status,
+                    json.dumps(violations),
+                    note,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE endpoints
+                SET drift_state_json = ?, drift_status = ?, last_drift_score = ?, last_seen = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(serialize_drift(drift_monitor)),
+                    drift_status,
+                    float(drift_score),
+                    now,
+                    endpoint_id,
+                ),
+            )
+
+    def get_drift_history(self, endpoint_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts, http_status, drift_score, drift_status, violations_json, note
+                FROM drift_events
+                WHERE endpoint_id = ?
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (endpoint_id, int(limit)),
+            ).fetchall()
+            return [
+                {
+                    "ts": float(r["ts"]),
+                    "http_status": r["http_status"],
+                    "drift_score": float(r["drift_score"]),
+                    "drift_status": r["drift_status"],
+                    "violations": json.loads(r["violations_json"] or "[]"),
+                    "note": r["note"],
+                }
+                for r in rows
+            ]

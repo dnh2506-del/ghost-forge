@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px system-ui, sans-serif; width: 340px; margin: 12px; color: #1f1f1f; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  .row { margin: 8px 0; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 5px; }
+  input:disabled { background: #f3f3f3; color: #666; cursor: not-allowed; }
+  button { padding: 6px 10px; cursor: pointer; }
+  .muted { color: #666; font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; background: #eee; }
+  .ttl { color: #137333; font-size: 12px; margin: 4px 0; }
+  .guard { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 6px; line-height: 1.35; }
+  .guard-danger { color: #b3261e; background: #fce8e6; border: 1px solid #f28b82; }
+  .guard-warn { color: #7a5200; background: #fef7e0; border: 1px solid #f9ab00; }
+  #msg { color: #b3261e; min-height: 1em; }
+  ul { padding-left: 16px; margin: 4px 0; }
+</style>
+</head>
+<body>
+  <h1>Ghost Sniffer</h1>
+  <div class="row">Bridge: <span id="status" class="pill">…</span></div>
+
+  <div class="row">
+    <b id="origin">—</b>
+    <div id="ttl" class="ttl" hidden></div>
+    <div><button id="toggle" disabled>Bật sniff cho site này</button></div>
+    <div id="guard" class="guard" hidden></div>
+    <label class="muted"><input type="checkbox" id="unsafe" disabled>
+      Cho phép replay POST/PUT/DELETE (nguy hiểm)</label>
+  </div>
+
+  <div class="row"><div class="muted">Endpoint đang drift</div><ul id="drift"></ul></div>
+  <hr>
+  <div class="row"><label>WS URL (chỉ loopback)<input type="text" id="wsUrl"></label></div>
+  <div class="row"><label>Pairing token<input type="password" id="token" autocomplete="off"></label></div>
+  <div class="row"><button id="save">Lưu</button></div>
+  <div id="msg"></div>
+  <script src="safety_guard.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
