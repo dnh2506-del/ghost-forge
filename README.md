@@ -4,7 +4,7 @@ Deterministic browser API compiler, schema drift guard, OpenTabs plugin exporter
 
 `ghost-forge` turns undocumented web app JSON traffic (from `.har` files or passive Chrome MV3 sniffing) into:
 1. **Live MCP tools** (`list_live_endpoints`, `inspect_endpoint`, `call_live_api`) that execute same-origin `fetch()` calls inside your open Chrome tab.
-2. **OpenTabs TypeScript + Zod plugins** (packages for the [OpenTabs](https://www.google.com/search?q=https%3A%2F%2Fopentabs.dev) browser-plugin ecosystem) ready to build and load without writing schemas by hand.
+2. **OpenTabs TypeScript + Zod plugins** (packages for the [OpenTabs](https://opentabs.dev) browser-plugin ecosystem) ready to build and load without writing schemas by hand.
 
 Zero LLM tokens are spent on API discovery, path templating, schema inference, or drift detection. Everything runs locally and deterministically in Python + SQLite.
 
@@ -121,4 +121,4 @@ python cli.py reset-schema <endpoint_id> --db forge.db
 
 ## License
 
-MIT License. See [LICENSE](https://www.google.com/search?q=LICENSE).
+MIT License. See [LICENSE](LICENSE).
