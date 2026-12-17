@@ -18,6 +18,9 @@ from urllib.parse import parse_qs, urlparse
 from forge_store import (
     DEFAULT_DB_PATH,
     ForgeStore,
+    is_sensitive_host,
+    mask_sample_path,
+    scrub_sensitive_payload,
     strip_sensitive_headers,
     strip_sensitive_query,
 )
@@ -212,6 +215,8 @@ def parse_har_entry(entry: dict[str, Any]) -> ParsedEntry | None:
 
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
+    if not host or is_sensitive_host(host):
+        return None
     if parsed.port and parsed.port not in (80, 443):
         host = f"{host}:{parsed.port}"
     segs = [s for s in parsed.path.split("/") if s]
@@ -294,16 +299,18 @@ def load_har_files(
             last_skel: Any = None
 
             for pe in group_items:
-                res_acc.add(pe.res_body)
-                last_skel = skeleton(pe.res_body)
+                safe_res = scrub_sensitive_payload(pe.res_body)
+                res_acc.add(safe_res)
+                last_skel = skeleton(safe_res)
                 if pe.query:
                     q_acc.add(pe.query)
                 if pe.req_body is not None:
-                    req_acc.add(pe.req_body)
+                    req_acc.add(scrub_sensitive_payload(pe.req_body))
                 merged_headers.update(pe.req_headers)
                 statuses.add(pe.status)
-                if pe.path not in samples and len(samples) < 5:
-                    samples.append(pe.path)
+                masked = mask_sample_path(pe.path, tpl)
+                if masked not in samples and len(samples) < 5:
+                    samples.append(masked)
 
             rec = store.upsert_endpoint(
                 host=host,

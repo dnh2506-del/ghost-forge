@@ -15,18 +15,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import time
 from collections import defaultdict
 from typing import Any
 from urllib.parse import quote
 
-from forge_store import ForgeStore, export_json_schema, summarize_S
+from forge_store import (
+    ForgeStore,
+    export_json_schema,
+    is_sensitive_host,
+    scrub_sensitive_payload,
+    summarize_S,
+)
 from sniffer_core import drift_score, evaluate
 from ws_bridge import WSBridge
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "api-forge-mcp", "version": "0.1.0"}
+SERVER_INFO = {"name": "ghost-forge", "version": "0.1.1"}
+MAX_RESPONSE_BYTES = 128 * 1024
+_PATH_PARAM_RX = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+_UNSAFE_PARAM_RX = re.compile(r"(/|\\|%2e|%2f|%5c|[\x00-\x1f\x7f])", re.I)
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -162,7 +172,10 @@ class MCPServer:
     # ================= TOOL HANDLERS =================
 
     async def tool_list_live_endpoints(self, args: dict[str, Any]) -> dict[str, Any]:
-        limit = min(max(int(args.get("limit") or 50), 1), 200)
+        raw_limit = args.get("limit", 50)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+            return {"error": "INVALID_ARGUMENT", "message": "'limit' must be an integer between 1 and 200."}
+        limit = min(max(raw_limit, 1), 200)
         eps = self.store.list_endpoints(
             host=args.get("host"),
             method=args.get("method"),
@@ -226,7 +239,33 @@ class MCPServer:
         ep_id = str(args.get("endpoint_id") or "").strip()
         ep = self.store.get_endpoint(ep_id)
         if not ep:
-            return {"error": f"Khong tim thay endpoint_id '{ep_id}' trong forge.db."}
+            return {"error": f"Endpoint '{ep_id}' not found in forge.db."}
+
+        if is_sensitive_host(ep.host):
+            return {
+                "blocked": True,
+                "reason": "SENSITIVE_HOST_BLOCKED",
+                "message": f"Blocked replay to sensitive host '{ep.host}' by server-side safety guard.",
+            }
+
+        # Validate structured arguments cleanly (return isError rather than protocol crash)
+        path_params = args.get("path_params")
+        if path_params is None:
+            path_params = {}
+        elif not isinstance(path_params, dict):
+            return {"error": "INVALID_ARGUMENT", "message": "'path_params' must be a JSON object."}
+
+        query = args.get("query")
+        if query is None:
+            query = {}
+        elif not isinstance(query, dict):
+            return {"error": "INVALID_ARGUMENT", "message": "'query' must be a JSON object."}
+
+        headers = args.get("headers")
+        if headers is None:
+            headers = {}
+        elif not isinstance(headers, dict):
+            return {"error": "INVALID_ARGUMENT", "message": "'headers' must be a JSON object."}
 
         # 1) Safety gate: GET-only by default
         if ep.method != "GET":
@@ -235,24 +274,22 @@ class MCPServer:
                     "blocked": True,
                     "reason": "READ_ONLY_DEFAULT",
                     "message": (
-                        f"Chan request {ep.method} {ep.path_template}: mac dinh chi cho phep GET "
-                        "de tranh rui ro sua/xoa du lieu hoac khoa tai khoan. "
-                        "Khoi dong lai server voi --allow-mutations neu ban thuc su can ghi du lieu."
+                        f"Blocked {ep.method} {ep.path_template}: read-only (GET) is enforced by default. "
+                        "Restart server with --allow-mutations only if you intentionally need write calls."
                     ),
                 }
-            if not args.get("allow_mutation", False):
+            allow_mut = args.get("allow_mutation", False)
+            if not (isinstance(allow_mut, bool) and allow_mut is True):
                 return {
                     "blocked": True,
                     "reason": "MUTATION_CONFIRMATION_REQUIRED",
                     "message": (
-                        f"Endpoint {ep.method} {ep.path_template} la thao tac ghi. "
-                        "Truyen allow_mutation=true de xac nhan."
+                        f"Endpoint {ep.method} {ep.path_template} is a write operation. "
+                        "Pass boolean allow_mutation=true to confirm."
                     ),
                 }
 
-        # 2) Build concrete path from path_template
-        path_params = args.get("path_params") or {}
-        concrete_path = ep.path_template
+        # 2) Build concrete path from path_template with traversal guard and single-pass substitution
         missing = [p for p in ep.path_params() if p not in path_params]
         if missing:
             return {
@@ -260,10 +297,22 @@ class MCPServer:
                 "missing_params": missing,
                 "path_template": ep.path_template,
             }
+
+        sanitized_params: dict[str, str] = {}
         for k, v in path_params.items():
-            concrete_path = concrete_path.replace(
-                "{" + str(k) + "}", quote(str(v), safe="")
-            )
+            sv = str(v)
+            if sv in ("", ".", "..") or ".." in sv or _UNSAFE_PARAM_RX.search(sv):
+                return {
+                    "error": "INVALID_PATH_PARAM",
+                    "message": f"Unsafe path parameter value for '{k}'.",
+                    "path_template": ep.path_template,
+                }
+            sanitized_params[str(k)] = quote(sv, safe="")
+
+        concrete_path = _PATH_PARAM_RX.sub(
+            lambda m: sanitized_params.get(m.group(1), m.group(0)),
+            ep.path_template,
+        )
 
         # 3) Rate limit per host
         waited = await self.limiter.acquire(ep.host)
@@ -274,14 +323,15 @@ class MCPServer:
                 host=ep.host,
                 method=ep.method,
                 path=concrete_path,
-                query=args.get("query") or {},
-                headers=args.get("headers") or {},
+                query=query,
+                headers=headers,
                 body=args.get("body"),
             )
         except Exception as exc:
+            err_msg = str(exc).strip() or f"{type(exc).__name__}: replay timed out or failed."
             return {
                 "error": "BRIDGE_ERROR",
-                "message": str(exc),
+                "message": err_msg,
                 "endpoint_id": ep.id,
             }
 
@@ -302,6 +352,14 @@ class MCPServer:
             except Exception:
                 parsed_body = raw_body
 
+        # Cap payload returned to LLM to prevent context flooding
+        serialized_data = json.dumps(parsed_body, ensure_ascii=False)
+        data_truncated = False
+        returned_data: Any = parsed_body
+        if len(serialized_data.encode("utf-8")) > MAX_RESPONSE_BYTES:
+            data_truncated = True
+            returned_data = serialized_data[:MAX_RESPONSE_BYTES] + "... [TRUNCATED]"
+
         result: dict[str, Any] = {
             "endpoint_id": ep.id,
             "host": ep.host,
@@ -310,7 +368,9 @@ class MCPServer:
             "http_status": status,
             "rate_limit_wait_sec": round(waited, 3),
             "unreplayable": ep.unreplayable,
-            "data": parsed_body,
+            "untrusted_external_data": True,
+            "data_truncated": data_truncated,
+            "data": returned_data,
         }
         if ep.unreplayable:
             result["unreplayable_note"] = (
@@ -336,11 +396,14 @@ class MCPServer:
             result["drift_status"] = "AUTH_EXPIRED"
             return result
 
-        # 6) Real-time sniffer_core Drift evaluation on JSON response
-        if 200 <= status < 300 and ep.res_schema is not None and not isinstance(parsed_body, str):
-            viols = evaluate(ep.res_schema, parsed_body)
+        # 6) Real-time sniffer_core Drift evaluation on JSON response (re-fetch ep to avoid lost updates)
+        fresh_ep = self.store.get_endpoint(ep.id) or ep
+        if 200 <= status < 300 and fresh_ep.res_schema is not None and not isinstance(parsed_body, str):
+            safe_body = scrub_sensitive_payload(parsed_body)
+            viols = evaluate(fresh_ep.res_schema, safe_body)
             d_score = drift_score(viols)
-            d_status = ep.drift_monitor.feed(d_score)
+            d_status = fresh_ep.drift_monitor.feed(d_score)
+            ep = fresh_ep
             viol_list = [
                 {"path": p, "kind": k, "weight": round(w, 4)}
                 for p, k, w in sorted(viols)
@@ -368,10 +431,22 @@ class MCPServer:
 
     # ================= JSON-RPC 2.0 DISPATCH =================
 
-    async def handle_rpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+    async def handle_rpc(self, msg: Any) -> dict[str, Any] | None:
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: expected a JSON object."},
+            }
         method = msg.get("method")
         req_id = msg.get("id")
         params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected a JSON object."},
+            }
 
         if req_id is None:
             return None
@@ -401,6 +476,15 @@ class MCPServer:
             if method == "tools/call":
                 tname = params.get("name")
                 targs = params.get("arguments") or {}
+                if not isinstance(targs, dict):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps({"error": "INVALID_ARGUMENTS", "message": "arguments must be an object"})}],
+                            "isError": True,
+                        },
+                    }
                 if tname == "list_live_endpoints":
                     payload = await self.tool_list_live_endpoints(targs)
                 elif tname == "inspect_endpoint":
@@ -440,8 +524,24 @@ class MCPServer:
                 "error": {"code": -32000, "message": str(exc)},
             }
 
+    def _write_stdout(self, obj: dict[str, Any]) -> None:
+        try:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except UnicodeEncodeError:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
+
     async def serve_stdio(self) -> None:
         """Read newline-delimited JSON-RPC from stdin and write responses to stdout."""
+        for stream in (sys.stdin, sys.stdout):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+
         loop = asyncio.get_running_loop()
         print("[MCPServer] Ready on stdio (3 meta-tools: list_live_endpoints, inspect_endpoint, call_live_api)", file=sys.stderr, flush=True)
 
@@ -455,16 +555,22 @@ class MCPServer:
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
-                err = {
+                self._write_stdout({
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
-                sys.stdout.write(json.dumps(err) + "\n")
-                sys.stdout.flush()
+                })
                 continue
 
-            resp = await self.handle_rpc(msg)
+            try:
+                resp = await self.handle_rpc(msg)
+            except Exception as exc:
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": str(exc) or type(exc).__name__},
+                }
+
             if resp is not None:
-                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+                self._write_stdout(resp)

@@ -19,11 +19,26 @@
     'login.microsoftonline.com',
     'appleid.apple.com',
     'icloud.com',
+    'github.com',
+    'gitlab.com',
+    'aws.amazon.com',
+    'console.cloud.google.com',
+    'portal.azure.com',
+    'drive.google.com',
+    'outlook.office.com',
+    'outlook.office365.com',
+    'okta.com',
+    'auth0.com',
+    '1password.com',
+    'bitwarden.com',
     // Banking / Payment / Crypto
     'paypal.com',
     'stripe.com',
+    'wise.com',
     'binance.com',
     'coinbase.com',
+    'okx.com',
+    'bybit.com',
     'momo.vn',
     'zalopay.vn',
     'vnpay.vn',
@@ -38,6 +53,7 @@
   ]);
 
   const HARD_BLOCK_REGEX = /(?:bank|pay\.|wallet|checkout|auth\.)/i;
+  const PRIVATE_LAN_IP_REGEX = /^(?:10(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2})$/;
 
   const CAUTION_DOMAINS = Object.freeze([
     'facebook.com',
@@ -69,10 +85,14 @@
     return false;
   }
 
+  function isPrivateLanIp(host) {
+    return PRIVATE_LAN_IP_REGEX.test(host);
+  }
+
   function isHardBlocked(originOrUrl) {
     const host = extractHost(originOrUrl);
     if (!host) return false;
-    return matchesDomainList(host, HARD_BLOCKLIST) || HARD_BLOCK_REGEX.test(host);
+    return matchesDomainList(host, HARD_BLOCKLIST) || HARD_BLOCK_REGEX.test(host) || isPrivateLanIp(host);
   }
 
   function isCautionSite(originOrUrl) {
@@ -106,6 +126,7 @@
     SNIFF_TTL_MS,
     TTL_ALARM_PREFIX,
     extractHost,
+    isPrivateLanIp,
     isHardBlocked,
     isCautionSite,
     ttlAlarmName,

@@ -4,6 +4,8 @@ Commands:
   python cli.py compile <file1.har> [file2.har ...] [--db forge.db] [--min-fanout 3]
   python cli.py export --target opentabs [--db forge.db] [--host domain] [--out ./export]
   python cli.py serve [--db forge.db] [--host 127.0.0.1] [--port 8765] [--rate-limit 1.5]
+  python cli.py token [--db forge.db]
+  python cli.py reset-schema <endpoint_id> [--db forge.db]
 """
 
 from __future__ import annotations
@@ -88,12 +90,32 @@ async def _run_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    return asyncio.run(_run_serve(args))
+    try:
+        return asyncio.run(_run_serve(args))
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_token(args: argparse.Namespace) -> int:
+    store = ForgeStore(args.db)
+    print(store.get_or_create_pairing_token())
+    return 0
+
+
+def cmd_reset_schema(args: argparse.Namespace) -> int:
+    store = ForgeStore(args.db)
+    ok = store.reset_endpoint_schema(args.endpoint_id)
+    if not ok:
+        print(f"Error: endpoint_id '{args.endpoint_id}' not found in {args.db}", file=sys.stderr)
+        return 1
+    print(json.dumps({"reset": True, "endpoint_id": args.endpoint_id}, indent=2))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="api-forge",
+        prog="ghost-forge",
         description="Deterministic HAR/Live API compiler -> OpenTabs Plugin & Live MCP Server.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -167,10 +189,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_srv.set_defaults(func=cmd_serve)
 
+    # 4) token
+    p_tok = sub.add_parser(
+        "token",
+        help="Print (or initialize) the persistent WebSocket Pairing Token stored in forge.db.",
+    )
+    p_tok.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path (default: forge.db).")
+    p_tok.set_defaults(func=cmd_token)
+
+    # 5) reset-schema
+    p_rst = sub.add_parser(
+        "reset-schema",
+        help="Clear compiled response schema and DriftMonitor for an endpoint so it can re-baseline.",
+    )
+    p_rst.add_argument("endpoint_id", help="Target endpoint_id to reset.")
+    p_rst.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path (default: forge.db).")
+    p_rst.set_defaults(func=cmd_reset_schema)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

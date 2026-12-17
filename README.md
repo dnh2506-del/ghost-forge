@@ -1,10 +1,10 @@
 # ghost-forge
 
-Deterministic browser API compiler, schema drift guard, and local live-replay MCP bridge.
+Deterministic browser API compiler, schema drift guard, OpenTabs plugin exporter, and local live-replay MCP bridge.
 
 `ghost-forge` turns undocumented web app JSON traffic (from `.har` files or passive Chrome MV3 sniffing) into:
-1. **Live MCP tools** (`list_live_endpoints`, `inspect_endpoint`, `call_live_api`) that execute same-origin `fetch()` calls inside your authenticated Chrome tab.
-2. **OpenTabs TypeScript + Zod plugins** ready to build and drop into the OpenTabs ecosystem.
+1. **Live MCP tools** (`list_live_endpoints`, `inspect_endpoint`, `call_live_api`) that execute same-origin `fetch()` calls inside your open Chrome tab.
+2. **OpenTabs TypeScript + Zod plugins** (packages for the [OpenTabs](https://www.google.com/search?q=https%3A%2F%2Fopentabs.dev) browser-plugin ecosystem) ready to build and load without writing schemas by hand.
 
 Zero LLM tokens are spent on API discovery, path templating, schema inference, or drift detection. Everything runs locally and deterministically in Python + SQLite.
 
@@ -22,29 +22,22 @@ AI Agent (MCP stdio) <---> mcp_server.py <---> ws_bridge.py <---> sniffer_core.p
 
 ## Key Features
 
-- **Deterministic Core (`sniffer_core.py`)**: 2-level response-shape path templating, English singularization for param naming, GraphQL/JSON-RPC normalization, dynamic `map<str, V>` schema accumulation, JSON Schema Draft-7 export, PII-safe skeletons, and EWMA + sustained `DriftMonitor`.
-- **10-Second Offline Start (`har_loader.py`)**: Compile one or more `.har` exports into `forge.db` without installing the browser extension. Static assets, analytics/tracking hosts, and `Cookie`/`Authorization`/CSRF headers are stripped automatically.
-- **Security-First Live Bridge (`ws_bridge.py` + `extension/`)**:
-  - Loopback-only (`127.0.0.1:8765`), strict `Origin: chrome-extension://` check, constant-time Pairing Token handshake (`AUTH` -> `AUTH_OK`).
-  - Auth headers are resolved inside the tab (`localStorage`/`sessionStorage`/cookie pointer) and never leave the browser. Nonce/HMAC endpoints are flagged `unreplayable: true`.
-  - MCP `call_live_api` is **GET-only by default**, rate-limited (`1 req / 1.5s` per host), and runs `evaluate()` + `DriftMonitor` + `401/403 Auth Expired` checks on every response.
-- **OpenTabs Exporter (`opentabs_exporter.py`)**: Compiles `forge.db` schemas into a standalone `opentabs-plugin-*` TypeScript package with JSON-Schema-safe Zod schemas.
-
-## Built-in Account & Financial Safety Guard
-
-The Chrome extension (`extension/safety_guard.js`, `background.js`, `popup.js`) enforces hard safety boundaries to protect sensitive accounts and financial sessions:
-
-- **Hard Blocklist (`HARD_BLOCKLIST`)**: Permanently blocks sniffing, `page_hook.js` injection, and live replay on AI providers (`claude.ai`, `chatgpt.com`, `openai.com`, `gemini.google.com`, `aistudio.google.com`, `perplexity.ai`, `grok.com`), Auth/Mail/Cloud portals (`accounts.google.com`, `mail.google.com`, `myaccount.google.com`, `login.live.com`, `login.microsoftonline.com`, `appleid.apple.com`, `icloud.com`), banking/payment/crypto platforms (`paypal.com`, `stripe.com`, `binance.com`, `coinbase.com`, `momo.vn`, `zalopay.vn`, `vnpay.vn`, `vietcombank.com.vn`, `techcombank.com`, `mbbank.com.vn`, `acb.com.vn`, `tpb.vn`, `vpbank.com.vn`, `bidv.com.vn`, `vietinbank.vn`, and subdomains), as well as any hostname matching `bank`, `pay.`, `wallet`, `checkout`, or `auth.`.
-- **Social / E-Commerce Caution Notice**: Major social and e-commerce platforms (`facebook.com`, `zalo.me`, `tiktok.com`, `shopee.vn`) remain opt-in but display an amber reminder in the popup recommending an incognito tab or secondary account when replaying requests.
-- **30-Minute Auto-Disarm TTL**: Every enabled origin expires automatically after 30 minutes via `chrome.alarms`, unregistering its hook scripts and revoking its host permission while showing the remaining countdown in the popup.
+- **Deterministic Core (`sniffer_core.py`)**: Response-shape path templating (full trie collapse for `.har` compilation; segment heuristics for live traffic), English singularization for param naming, GraphQL/JSON-RPC normalization, dynamic `map<str, V>` schema accumulation, JSON Schema Draft-7 export, structural skeletons, and EWMA + sustained `DriftMonitor`.
+- **Offline HAR Compile (`har_loader.py`)**: Compile one or more `.har` exports into `forge.db` without installing the browser extension. Static assets, analytics/tracking hosts, sensitive hosts, and auth headers are stripped automatically.
+- **Defense-in-Depth Live Bridge (`ws_bridge.py` + `extension/`)**:
+  - Loopback-only (`127.0.0.1:8765`), `Origin: chrome-extension://` gate (optionally pinned to a single extension ID via `--allowed-ext-id`), constant-time Pairing Token handshake (`AUTH` -> `AUTH_OK`).
+  - **Built-in Account & Financial Safety Guard**: Both the Chrome extension (`safety_guard.js`) and the Python server (`forge_store.is_sensitive_host`) block sensitive domains (AI platforms, email/SSO/cloud consoles, banking/crypto/payment sites, private LAN IPs). Sniffing is opt-in per origin and auto-disarms after 30 minutes (`chrome.alarms`).
+  - **Data Hygiene**: Sensitive request headers (only an explicit allow-list is retained), sensitive query/body keys, PII-like string values, and dynamic path segments in `sample_paths` are scrubbed before persisting to `forge.db`.
+  - **Read-Only Default**: `call_live_api` allows `GET` only by default, enforces a per-host rate limit (`1 req / 1.5s`), blocks path traversal (`..` / `%2e`), caps response size returned to the LLM, and runs `DriftMonitor` + `401/403 Auth Expired` checks on every call.
+- **OpenTabs Exporter (`opentabs_exporter.py`)**: Compiles `forge.db` schemas into a standalone `opentabs-plugin-*` TypeScript + Zod package.
 
 ## Requirements
 
 - Python 3.10+
-- 1 external package:
+- 1 external dependency:
 
 ```bash
-pip install websockets
+pip install -r requirements.txt
 ```
 
 ## Quick Start
@@ -56,19 +49,22 @@ python cli.py compile trace.har --db forge.db
 python cli.py export --target opentabs --out ./exported_plugin
 ```
 
-### 2. Live Sniffing + Replay with Chrome MV3 Extension
+*(On macOS/Linux, use `python3` if `python` is not mapped to Python 3.)*
 
-1. Start the bridge once to generate/view your Pairing Token:
+### 2. Pair the Chrome MV3 Extension
+
+1. Print (or initialize) your persistent Pairing Token without starting the server:
    ```bash
-   python cli.py serve --ws-only
+   python cli.py token --db forge.db
    ```
+   *(You can also override it via the `FORGE_PAIRING_TOKEN` environment variable.)*
 2. Open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
-3. Open the **Ghost Sniffer** popup, paste the Pairing Token, click **Save**, and enable sniffing on a target site.
-4. Stop the `--ws-only` terminal (`Ctrl+C`) before connecting your MCP client so port `8765` is free.
+3. Open the **Ghost Sniffer** popup, paste the Pairing Token, and click **Save**.
+4. Navigate to a non-sensitive target site, enable sniffing for that origin (auto-disarms after 30 minutes), and click around once to capture endpoints into `forge.db`.
 
 ### 3. Connect to an MCP Client (Antigravity, Roo Code, Cline, Claude Desktop)
 
-Add `ghost-forge` to your MCP JSON configuration:
+Add `ghost-forge` to your MCP JSON configuration, replacing `/path/to/ghost-forge` with your actual clone path:
 
 ```json
 {
@@ -76,28 +72,53 @@ Add `ghost-forge` to your MCP JSON configuration:
     "ghost-forge": {
       "command": "python",
       "args": [
-        "D:/Projects/ghost-forge/cli.py",
+        "/path/to/ghost-forge/cli.py",
         "serve",
         "--db",
-        "D:/Projects/ghost-forge/forge.db"
+        "/path/to/ghost-forge/forge.db"
       ]
     }
   }
 }
 ```
 
+Optional flags for `serve`:
+- `--allowed-ext-id <id>`: Pin the WebSocket Origin gate to your exact unpacked Chrome extension ID.
+- `--port <port>`: Use an alternate loopback port (default `8765`).
+- `--rate-limit <sec>`: Per-host minimum interval between live calls (default `1.5`).
+- `--allow-mutations`: Permit `POST`/`PUT`/`PATCH`/`DELETE` via `call_live_api` (off by default).
+
 MCP exposes 3 fixed meta-tools:
-- `list_live_endpoints`: List compiled endpoints, hit counts, `unreplayable` flags, and drift status.
-- `inspect_endpoint`: View JSON Schema Draft-7, path/query params, PII-safe skeleton, and drift history.
-- `call_live_api`: Execute a live same-origin `GET` call inside the open browser tab with real-time drift and `401` session checks. (Pass `--allow-mutations` to `serve` only if you intentionally need `POST`/`PUT`/`PATCH`/`DELETE`.)
+- `list_live_endpoints`: Browse compiled endpoints, hit counts, `unreplayable` flags, and drift status.
+- `inspect_endpoint`: View JSON Schema Draft-7, path/query params, structural skeleton, and drift history.
+- `call_live_api`: Execute a live same-origin `GET` call inside the open browser tab with real-time drift and `401/403` session checks.
+
+### 4. Re-Baseline a Drifted Endpoint
+
+If an upstream API legitimately changes its JSON schema and `DriftMonitor` marks it `BROKEN`, reset its baseline cleanly:
+
+```bash
+python cli.py reset-schema <endpoint_id> --db forge.db
+```
+
+## Threat Model & Known Limitations
+
+- **Single-process WS Bridge**: `serve` binds `127.0.0.1:8765` inside the MCP server process. Running two MCP clients simultaneously on the same port will fail fast with a clear port-in-use error; pass `--port` or keep one active bridge.
+- **Same-origin replay constraint**: SPAs that call a separate API subdomain (e.g. `api.example.com` from `www.example.com`) require a tab open on the target origin for same-origin `fetch()` replay.
+- **Local trust boundary**: `forge.db` stores your Pairing Token and learned endpoint metadata locally (excluded via `.gitignore`). Never commit or share `forge.db`.
+- **Site Terms of Service**: Automated replay runs inside your own authenticated browser session. Respect target website Terms of Service and rate limits; do not run aggressive replay loops on primary personal accounts.
 
 ## Project Layout
 
 - `sniffer_core.py`: Pure-Python deterministic core (templating, schema accumulator, JSON Schema export, drift monitor).
-- `forge_store.py`: SQLite persistence (`forge.db`) and lossless `S` / `DriftMonitor` serialization.
+- `forge_store.py`: SQLite persistence (`forge.db`), sensitive host/key/header scrubbing, and lossless `S` / `DriftMonitor` serialization.
 - `har_loader.py`: `.har` ingestion and static/tracking/secret filtering.
-- `ws_bridge.py`: Loopback WebSocket bridge implementing `AUTH`, `PING`/`PONG`, `CAPTURED_API`, `REPLAY_FETCH`, `REPLAY_RESULT`.
+- `ws_bridge.py`: Loopback WebSocket bridge (`AUTH`, `PING`/`PONG`, `CAPTURED_API`, `REPLAY_FETCH`, `REPLAY_RESULT`).
 - `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server.
 - `opentabs_exporter.py`: OpenTabs TypeScript + Zod plugin generator.
-- `cli.py`: Unified CLI (`compile`, `export`, `serve`).
-- `extension/`: Chrome Manifest V3 extension (`manifest.json`, `safety_guard.js`, `page_hook.js`, `content.js`, `background.js`, `popup.html`, `popup.js`).
+- `cli.py`: Unified CLI (`compile`, `export`, `serve`, `token`, `reset-schema`).
+- `extension/`: Chrome Manifest V3 extension (`manifest.json`, `safety_guard.js`, `page_hook.js`, `content.js`, `background.js`, `popup.html`, `popup.js`, `icon.png`).
+
+## License
+
+MIT License. See [LICENSE](https://www.google.com/search?q=LICENSE).

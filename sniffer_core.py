@@ -372,6 +372,10 @@ def tname(v):
     return 'arr' if isinstance(v, list) else 'obj'
 
 
+_SAFE_ENUM_VAL = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,23}$')
+_MAX_DEPTH = 32
+
+
 class S:
     """Mergeable accumulator. 'unknown' (empty array, unseen) is the identity element.
     map_val: S | None  -> accumulated VALUE schema when objects are map<str, V> (keys are data)."""
@@ -387,10 +391,12 @@ class S:
         s.map_val = None            # S | None
         s.keykind = Counter()       # kinds of dynamic keys seen (int/uuid/email/hex/ulid/other)
 
-    def add(s, v):
+    def add(s, v, _depth=0):
         s.n += 1
         t = tname(v)
         s.types[t] += 1
+        if _depth >= _MAX_DEPTH:
+            return s
         if t == 'obj':
             if maplike(v):
                 s.map_n += 1
@@ -398,19 +404,21 @@ class S:
                     s.map_val = S()
                 for k, x in v.items():
                     s.keykind[key_kind(k)] += 1
-                    s.map_val.add(x)
+                    s.map_val.add(x, _depth + 1)
             else:
                 for k, x in v.items():
-                    s.fields.setdefault(k, S()).add(x)      # child.n = presence count
+                    s.fields.setdefault(k, S()).add(x, _depth + 1)      # child.n = presence count
         elif t == 'arr':
             s.empty += not v
             for x in v:
                 if s.elem is None:
                     s.elem = S()
-                s.elem.add(x)
+                s.elem.add(x, _depth + 1)
         elif t == 'str':
-            s.fmt[next((nm for nm, rx in FMT if rx.match(v)), 'plain')] += 1
-            if len(s.vals) <= 12:
+            fmt_name = next((nm for nm, rx in FMT if rx.match(v)), 'plain')
+            s.fmt[fmt_name] += 1
+            # Only retain short identifier-like plain strings for enum inference (never spaces, emails, JWTs, URLs)
+            if fmt_name == 'plain' and len(s.vals) <= 12 and _SAFE_ENUM_VAL.match(v):
                 s.vals.add(v)
         return s
 
@@ -435,15 +443,19 @@ def optional(parent, name):
     return parent.fields[name].n < parent.types['obj'] - parent.map_n
 
 
-def skeleton(v):
+def skeleton(v, _depth=0):
     """What may be sent to a free LLM: types + formats only, never values or data-like keys."""
     t = tname(v)
+    if _depth >= _MAX_DEPTH:
+        return t
     if t == 'obj':
+        if not v:
+            return {}
         if maplike(v):
-            return {'<key>': skeleton(next(iter(v.values())))}
-        return {('<key>' if dynkey(k) else k): skeleton(x) for k, x in v.items()}   # PII hiding in a lone key
+            return {'<key>': skeleton(next(iter(v.values())), _depth + 1)}
+        return {('<key>' if dynkey(k) else k): skeleton(x, _depth + 1) for k, x in v.items()}   # PII hiding in a lone key
     if t == 'arr':
-        return [skeleton(v[0])] if v else []
+        return [skeleton(v[0], _depth + 1)] if v else []
     if t == 'str':
         return 'str:' + next((nm for nm, rx in FMT if rx.match(v)), 'plain')
     return t
@@ -518,8 +530,10 @@ def conf(n):
     return max(0.0, 1 - 3 / n) if n else 0.0      # "rule of three"
 
 
-def check(s, v, path='$', out=None):
+def check(s, v, path='$', out=None, _depth=0):
     out = set() if out is None else out
+    if _depth >= _MAX_DEPTH:
+        return out
     t = tname(v)
     ts, nullable = kind(s)
     if t == 'null':
@@ -533,19 +547,19 @@ def check(s, v, path='$', out=None):
     if t == 'obj':
         if is_map(s):                                 # map<str, V>: judge the VALUES, never the keys
             for x in v.values():
-                check(s.map_val, x, path + '{}', out)
+                check(s.map_val, x, path + '{}', out, _depth + 1)
         else:
             po = s.types['obj'] - s.map_n
             for k, c in s.fields.items():
                 if k in v:
-                    check(c, v[k], f'{path}.{k}', out)
+                    check(c, v[k], f'{path}.{k}', out, _depth + 1)
                 elif c.n == po:
                     out.add((f'{path}.{k}', 'missing_required', W['missing_required'] * conf(po)))
             if any(k not in s.fields for k in v):
                 out.add((path, 'new_field', W['new_field']))
     elif t == 'arr' and s.elem is not None:
         for x in v[:20]:
-            check(s.elem, x, path + '[]', out)
+            check(s.elem, x, path + '[]', out, _depth + 1)
     elif t == 'str' and s.fmt:
         top, c = s.fmt.most_common(1)[0]
         tot = sum(s.fmt.values())

@@ -8,7 +8,9 @@ const DEFAULTS = { token: '', wsUrl: 'ws://127.0.0.1:8765', origins: {} };   // 
 let cfgCache = null;
 const getCfg = async () => cfgCache || (cfgCache = await chrome.storage.local.get(DEFAULTS));
 
-let ws = null, authed = false, authTimer = null, pingTimer = null, retryTimer = null, backoff = 1000, badTokenFor = null;
+let ws = null, authed = false, connecting = false, authTimer = null, pingTimer = null, retryTimer = null, backoff = 1000, badTokenFor = null;
+const MAX_WS_PAYLOAD = 2 * 1024 * 1024;
+const SENSITIVE_REPLAY_HEADERS = new Set(['cookie', 'authorization', 'x-api-key', 'x-csrf-token']);
 const outbox = [];                                       // đệm nhỏ khi chưa AUTH_OK
 let tabsLock = Promise.resolve();
 let scriptsLock = Promise.resolve();
@@ -20,7 +22,10 @@ const isOrigin = (s) => { try { return typeof s === 'string' && new URL(s).origi
 
 // ------------------------------------------------------------------ WebSocket
 function sendWS(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN && authed) { ws.send(JSON.stringify(obj)); return true; }
+  let raw;
+  try { raw = JSON.stringify(obj); } catch (_) { return true; }
+  if (raw.length > MAX_WS_PAYLOAD) return true;
+  if (ws && ws.readyState === WebSocket.OPEN && authed) { ws.send(raw); return true; }
   return false;
 }
 function clearTimers() { clearTimeout(authTimer); clearInterval(pingTimer); authTimer = pingTimer = null; }
@@ -38,28 +43,33 @@ function startPing() {
 function flushOutbox() { while (outbox.length && sendWS(outbox[0])) outbox.shift(); }
 
 async function connect() {
-  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
-  const c = await getCfg();
-  if (!c.token) return setStatus('no_token');
-  if (!isLoopbackWs(c.wsUrl)) return setStatus('bad_url');          // chỉ cho phép loopback
-  if (badTokenFor === c.token) return;
-  let sock;
-  try { sock = new WebSocket(c.wsUrl); } catch (_) { return setStatus('bad_url'); }
-  ws = sock; authed = false;
-  setStatus('connecting');
-  sock.onopen = () => {
-    sock.send(JSON.stringify({ type: 'AUTH', token: c.token }));
-    authTimer = setTimeout(() => { if (!authed) { try { sock.close(); } catch (_) {} } }, 5000);
-  };
-  sock.onmessage = (ev) => onServerMessage(ev);
-  sock.onerror = () => {};
-  sock.onclose = (ev) => {
-    if (ws !== sock) return;
-    ws = null; authed = false; clearTimers();
-    if (ev.code === 4401) { badTokenFor = c.token; setStatus('bad_token'); return; }
-    setStatus('disconnected');
-    scheduleReconnect();
-  };
+  if (connecting || (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN))) return;
+  connecting = true;
+  try {
+    const c = await getCfg();
+    if (!c.token) return setStatus('no_token');
+    if (!isLoopbackWs(c.wsUrl)) return setStatus('bad_url');          // chỉ cho phép loopback
+    if (badTokenFor === c.token) return;
+    let sock;
+    try { sock = new WebSocket(c.wsUrl); } catch (_) { return setStatus('bad_url'); }
+    ws = sock; authed = false;
+    setStatus('connecting');
+    sock.onopen = () => {
+      sock.send(JSON.stringify({ type: 'AUTH', token: c.token }));
+      authTimer = setTimeout(() => { if (!authed) { try { sock.close(); } catch (_) {} } }, 5000);
+    };
+    sock.onmessage = (ev) => onServerMessage(ev);
+    sock.onerror = () => {};
+    sock.onclose = (ev) => {
+      if (ws !== sock) return;
+      ws = null; authed = false; clearTimers();
+      if (ev.code === 4401) { badTokenFor = c.token; setStatus('bad_token'); return; }
+      setStatus('disconnected');
+      scheduleReconnect();
+    };
+  } finally {
+    connecting = false;
+  }
 }
 
 function onServerMessage(ev) {
@@ -229,12 +239,21 @@ async function routeReplay(m) {
   if (method !== 'GET' && method !== 'HEAD' && !site.allowUnsafe) return fail('unsafe_method_blocked');
   if (m.body != null && JSON.stringify(m.body).length > 256 * 1024) return fail('body_too_large');
 
+  const cleanHeaders = {};
+  if (m.headers && typeof m.headers === 'object' && !Array.isArray(m.headers)) {
+    for (const [k, v] of Object.entries(m.headers)) {
+      if (typeof k === 'string' && !SENSITIVE_REPLAY_HEADERS.has(k.toLowerCase())) {
+        cleanHeaders[k] = v;
+      }
+    }
+  }
+
   const tab = await pickTab(m.origin);
   if (!tab) return fail('no_tab_for_origin');
   let res;
   try {
     res = await chrome.tabs.sendMessage(tab.id,
-      { __gs: 'replay', msg: { req_id: m.req_id, url: u.href, method, headers: m.headers || {}, body: m.body == null ? null : m.body, via: m.via } },
+      { __gs: 'replay', msg: { req_id: m.req_id, url: u.href, method, headers: cleanHeaders, body: m.body == null ? null : m.body, via: m.via } },
       { frameId: 0 });
   } catch (e) { return fail('tab_unreachable: ' + (e && e.message || e)); }
   if (!res) return fail('no_response_from_tab');
@@ -243,12 +262,15 @@ async function routeReplay(m) {
 
 // ------------------------------------------------------------------ sniff: content -> server
 async function onCaptured(m, sender) {
-  if (!m || typeof m !== 'object' || !sender || !sender.url || sender.frameId !== 0) return;
+  if (!m || typeof m !== 'object' || typeof m.url !== 'string' || !m.url || !sender || !sender.url || sender.frameId !== 0) return;
   let origin; try { origin = new URL(sender.url).origin; } catch (_) { return; }
-  if (isHardBlocked(origin) || (m.url && isHardBlocked(m.url))) return;
+  let targetOrigin; try { targetOrigin = new URL(m.url, sender.url).origin; } catch (_) { return; }
+  if (isHardBlocked(origin) || isHardBlocked(targetOrigin) || isHardBlocked(m.url)) return;
   const c = await getCfg();
   const site = c.origins[origin];
   if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return; }
+  const targetSite = c.origins[targetOrigin];
+  if (!targetSite || isExpired(targetSite)) { if (targetSite) disarmOrigin(targetOrigin); return; }
   const out = {
     type: 'CAPTURED_API',
     method: String(m.method || 'GET'),

@@ -8,7 +8,7 @@ Wire protocol (matched 1:1 with the MV3 Extension):
     {"type": "PING"} -> {"type": "PONG"}
 - Passive API capture from extension:
     {"type": "CAPTURED_API", "method": "...", "url": "...", "status": 200,
-     "req_body": null, "res_body": {...}, "unreplayable": false}
+     "req_body": null, "res_body": {...}, "unreplayable": false, "via": "fetch|xhr"}
 - Live replay RPC from server -> extension:
     {"type": "REPLAY_FETCH", "req_id": "...", "origin": "...", "url": "...",
      "method": "GET", "headers": {}, "body": null}
@@ -34,7 +34,10 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from forge_store import (
     ForgeStore,
+    is_sensitive_host,
     make_endpoint_id,
+    mask_sample_path,
+    scrub_sensitive_payload,
     strip_sensitive_headers,
     strip_sensitive_query,
 )
@@ -57,6 +60,21 @@ except ImportError:  # Fallback for older websockets (10.x - 12.x)
     _WS_ASYNCIO_API = False
 
 log = logging.getLogger("forge.ws_bridge")
+
+
+MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # 8 MiB cap to avoid 1009 disconnects on large JSON payloads
+
+
+def _is_error_payload(body: Any) -> bool:
+    """Detect HTTP-200 error envelopes (e.g. GraphQL errors without data) so they never poison baselines."""
+    if not isinstance(body, dict):
+        return False
+    errs = body.get("errors")
+    if isinstance(errs, list) and len(errs) > 0 and not body.get("data"):
+        return True
+    if body.get("error") and len(body) <= 3 and not body.get("data"):
+        return True
+    return False
 
 
 def _template_to_regex(path_template: str) -> re.Pattern[str]:
@@ -94,7 +112,7 @@ class WSBridge:
 
         self._server: Any = None
         self._clients: set[Any] = set()
-        self._pending_replays: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_replays: dict[str, tuple[asyncio.Future[dict[str, Any]], Any]] = {}
 
     @property
     def connected_clients(self) -> int:
@@ -112,9 +130,12 @@ class WSBridge:
         return True, ""
 
     def _check_token(self, provided: str | None) -> bool:
-        if not provided:
+        if not provided or not isinstance(provided, str):
             return False
-        return hmac.compare_digest(str(provided), self.pairing_token)
+        return hmac.compare_digest(
+            provided.encode("utf-8", errors="ignore"),
+            self.pairing_token.encode("utf-8"),
+        )
 
     def _extract_handshake_token(self, path: str, headers: Any) -> str | None:
         qs = parse_qs(urlparse(path).query)
@@ -186,11 +207,23 @@ class WSBridge:
             async for raw in websocket:
                 try:
                     msg = json.loads(raw)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError):
                     continue
-                await self._dispatch_message(websocket, msg)
+                if not isinstance(msg, dict):
+                    continue
+                try:
+                    await self._dispatch_message(websocket, msg)
+                except Exception as exc:
+                    log.warning("Dropped malformed WS message: %s", exc)
         finally:
             self._clients.discard(websocket)
+            # Fail any in-flight replay RPCs bound to this disconnected socket immediately
+            for req_id, (fut, owner_ws) in list(self._pending_replays.items()):
+                if owner_ws is websocket and not fut.done():
+                    fut.set_exception(
+                        RuntimeError("Chrome extension disconnected while awaiting REPLAY_RESULT.")
+                    )
+                    self._pending_replays.pop(req_id, None)
             log.info("Chrome extension disconnected (active=%d)", len(self._clients))
 
     async def _dispatch_message(self, websocket: Any, msg: dict[str, Any]) -> None:
@@ -202,9 +235,11 @@ class WSBridge:
 
         if mtype == "REPLAY_RESULT":
             req_id = str(msg.get("req_id") or "")
-            fut = self._pending_replays.pop(req_id, None)
-            if fut and not fut.done():
-                fut.set_result(msg)
+            entry = self._pending_replays.pop(req_id, None)
+            if entry is not None:
+                fut, _ = entry
+                if not fut.done():
+                    fut.set_result(msg)
             return
 
         if mtype == "CAPTURED_API":
@@ -234,7 +269,10 @@ class WSBridge:
         if method in ("OPTIONS", "HEAD") or is_static_or_analytics(url):
             return None
 
-        status = int(msg.get("status") or 0)
+        try:
+            status = int(msg.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
         unreplayable = bool(msg.get("unreplayable", False))
 
         res_body = msg.get("res_body")
@@ -260,6 +298,8 @@ class WSBridge:
         )
         parsed_origin = urlparse(origin)
         host = (parsed_origin.netloc or urlparse(url).netloc).lower()
+        if not host or is_sensitive_host(host):
+            return None
         clean_path = clean_path or "/"
 
         tpl = self._resolve_template(host, method, clean_path, gql_op_name)
@@ -282,8 +322,18 @@ class WSBridge:
         d_score = 0.0
         violations_list: list[Any] = []
 
-        if existing and existing.res_schema and existing.res_schema.n >= 1 and 200 <= status < 300:
-            viols = evaluate(existing.res_schema, res_body)
+        is_err_env = _is_error_payload(res_body)
+        safe_res_body = scrub_sensitive_payload(res_body)
+        safe_req_body = scrub_sensitive_payload(req_body) if req_body is not None else None
+
+        if (
+            existing
+            and existing.res_schema
+            and existing.res_schema.n >= 1
+            and 200 <= status < 300
+            and not is_err_env
+        ):
+            viols = evaluate(existing.res_schema, safe_res_body)
             d_score = drift_score(viols)
             drift_status = existing.drift_monitor.feed(d_score)
             violations_list = [
@@ -300,20 +350,25 @@ class WSBridge:
                 note="captured_api",
             )
 
-        res_acc = S().add(res_body) if 200 <= status < 300 and drift_status == "OK" else None
+        res_acc = (
+            S().add(safe_res_body)
+            if 200 <= status < 300 and not is_err_env and drift_status == "OK"
+            else None
+        )
         q_acc = S().add(safe_q) if safe_q else None
-        rb_acc = S().add(req_body) if req_body is not None else None
+        rb_acc = S().add(safe_req_body) if safe_req_body is not None else None
+        masked_path = mask_sample_path(clean_path, tpl)
 
         rec = self.store.upsert_endpoint(
             host=host,
             method=method,
             path_template=tpl,
-            sample_paths=[clean_path],
+            sample_paths=[masked_path],
             req_headers=safe_headers,
             query_schema=q_acc,
             req_body_schema=rb_acc,
             res_schema=res_acc,
-            res_skeleton=skeleton(res_body) if 200 <= status < 300 else None,
+            res_skeleton=skeleton(safe_res_body) if 200 <= status < 300 and not is_err_env else None,
             status_codes=[status] if status else [],
             hits=1,
             unreplayable=unreplayable,
@@ -353,7 +408,7 @@ class WSBridge:
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending_replays[req_id] = fut
+        self._pending_replays[req_id] = (fut, ws)
 
         # Strip synthetic GraphQL #OpName suffix before building HTTP URL
         http_path = path.split("#", 1)[0]
@@ -378,23 +433,32 @@ class WSBridge:
             self._pending_replays.pop(req_id, None)
 
     async def start(self) -> None:
-        if _WS_ASYNCIO_API:
-            self._server = await ws_serve(
-                self._handle_client,
-                self.host,
-                self.port,
-                process_request=self._process_request_v13,
-            )
-        else:
-            self._server = await ws_serve(
-                self._handle_client,
-                self.host,
-                self.port,
-                process_request=self._process_request_legacy,
-            )
+        try:
+            if _WS_ASYNCIO_API:
+                self._server = await ws_serve(
+                    self._handle_client,
+                    self.host,
+                    self.port,
+                    process_request=self._process_request_v13,
+                    max_size=MAX_WS_MESSAGE_BYTES,
+                )
+            else:
+                self._server = await ws_serve(
+                    self._handle_client,
+                    self.host,
+                    self.port,
+                    process_request=self._process_request_legacy,
+                    max_size=MAX_WS_MESSAGE_BYTES,
+                )
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot bind ws://{self.host}:{self.port} ({exc}). "
+                "Another ghost-forge instance may already be running on this port. "
+                "Stop the other process or pass --port <port>."
+            ) from exc
         print(
             f"[WSBridge] Listening on ws://{self.host}:{self.port} "
-            f"(Origin: chrome-extension://*, Pairing Token: {self.pairing_token})",
+            "(Origin: chrome-extension://*, run 'python cli.py token' to view pairing token)",
             file=sys.stderr,
             flush=True,
         )

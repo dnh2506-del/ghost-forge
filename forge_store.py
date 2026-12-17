@@ -7,6 +7,7 @@ PII-safe skeletons, unreplayable flags, and drift history in SQLite (forge.db).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -40,9 +41,100 @@ _SENSITIVE_HEADER_EXACT = frozenset({
 })
 
 _SENSITIVE_KEY_RX = re.compile(
-    r"(auth|token|cookie|secret|session|passwd|password|credential|api[-_]?key|csrf|xsrf|sig|signature|jwt)",
+    r"(auth|token|cookie|secret|session|passwd|password|credential|api[-_]?key|csrf|xsrf|(?<![a-z])sig(?![a-z])|signature|jwt|bearer|otp|pin|private[-_]?key)",
     re.I,
 )
+
+_PII_KEY_RX = re.compile(
+    r"(email|phone|mobile|full[-_]?name|first[-_]?name|last[-_]?name|user[-_]?name|address|ssn|passport|iban|card[-_]?number|cvv|dob|birth|national[-_]?id|tax[-_]?id)",
+    re.I,
+)
+
+_SENSITIVE_HOST_SUFFIXES = (
+    # AI platforms
+    "claude.ai", "chatgpt.com", "openai.com", "gemini.google.com", "aistudio.google.com",
+    "perplexity.ai", "grok.com",
+    # Auth / Identity / Email / Cloud / Dev
+    "accounts.google.com", "mail.google.com", "myaccount.google.com", "drive.google.com",
+    "console.cloud.google.com", "login.live.com", "login.microsoftonline.com",
+    "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+    "appleid.apple.com", "icloud.com", "github.com", "gitlab.com",
+    "aws.amazon.com", "console.aws.amazon.com", "portal.azure.com",
+    "okta.com", "auth0.com", "1password.com", "bitwarden.com",
+    # Payments / Crypto / Banking
+    "paypal.com", "stripe.com", "wise.com", "binance.com", "coinbase.com", "okx.com", "bybit.com",
+    "momo.vn", "zalopay.vn", "vnpay.vn", "vietcombank.com.vn", "techcombank.com",
+    "mbbank.com.vn", "acb.com.vn", "tpb.vn", "vpbank.com.vn", "bidv.com.vn", "vietinbank.vn",
+)
+
+_SENSITIVE_HOST_LABEL_RX = re.compile(
+    r"(^|[.-])(bank|banking|ebank|ibanking|wallet|checkout|auth|sso|oauth|login|signin|pay)([.-]|$)",
+    re.I,
+)
+
+_PRIVATE_IP_RX = re.compile(
+    r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|169\.254\.|0\.0\.0\.0)",
+)
+
+_MAX_DEPTH = 32
+
+
+def is_sensitive_host(host: str) -> bool:
+    """Server-side defense-in-depth blocklist for AI, Auth, Cloud, Banking, and LAN hosts."""
+    h = (host or "").strip().lower().split(":", 1)[0]
+    if not h:
+        return True
+    if _PRIVATE_IP_RX.match(h):
+        return True
+    for suffix in _SENSITIVE_HOST_SUFFIXES:
+        if h == suffix or h.endswith("." + suffix):
+            return True
+    if _SENSITIVE_HOST_LABEL_RX.search(h):
+        return True
+    return False
+
+
+def scrub_sensitive_payload(obj: Any, _depth: int = 0) -> Any:
+    """Recursively redact values under secret/PII keys while preserving JSON structure/types."""
+    if _depth >= _MAX_DEPTH:
+        return None
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if _SENSITIVE_KEY_RX.search(ks) or _PII_KEY_RX.search(ks):
+                if isinstance(v, str):
+                    out[ks] = ""
+                elif isinstance(v, bool):
+                    out[ks] = False
+                elif isinstance(v, (int, float)):
+                    out[ks] = 0
+                elif isinstance(v, list):
+                    out[ks] = []
+                elif isinstance(v, dict):
+                    out[ks] = {}
+                else:
+                    out[ks] = None
+            else:
+                out[ks] = scrub_sensitive_payload(v, _depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [scrub_sensitive_payload(x, _depth + 1) for x in obj[:100]]
+    return obj
+
+
+def mask_sample_path(clean_path: str, path_template: str) -> str:
+    """Mask dynamic path segments so raw user IDs or tokens are never stored in sample_paths."""
+    base_tpl = path_template.split("#", 1)[0]
+    tpl_segs = [s for s in base_tpl.split("/") if s]
+    raw_segs = [s for s in (clean_path or "/").split("/") if s]
+    if len(tpl_segs) != len(raw_segs):
+        return base_tpl or "/"
+    masked = [
+        ts if (ts.startswith("{") and ts.endswith("}")) else rs
+        for ts, rs in zip(tpl_segs, raw_segs)
+    ]
+    return "/" + "/".join(masked)
 
 _SAFE_HEADER_ALLOW = frozenset({
     "accept",
@@ -71,7 +163,7 @@ def strip_sensitive_headers(headers: dict[str, Any] | list[dict[str, Any]] | Non
             continue
         if kl in _SENSITIVE_HEADER_EXACT or _SENSITIVE_KEY_RX.search(kl):
             continue
-        if kl in _SAFE_HEADER_ALLOW or kl.startswith("x-"):
+        if kl in _SAFE_HEADER_ALLOW:
             clean[kl] = v[:256]
     return clean
 
@@ -95,43 +187,47 @@ def make_endpoint_id(host: str, method: str, path_template: str) -> str:
 
 # ================= LOSSLESS SERIALIZATION FOR sniffer_core v3 =================
 
-def serialize_S(s: S | None) -> dict[str, Any] | None:
-    if s is None:
+def serialize_S(s: S | None, _depth: int = 0) -> dict[str, Any] | None:
+    if s is None or _depth >= _MAX_DEPTH:
         return None
     out: dict[str, Any] = {
         "n": s.n,
         "types": dict(s.types),
-        "fields": {k: serialize_S(v) for k, v in s.fields.items()},
-        "elem": serialize_S(s.elem),
+        "fields": {
+            k: child
+            for k, v in s.fields.items()
+            if (child := serialize_S(v, _depth + 1)) is not None
+        },
+        "elem": serialize_S(s.elem, _depth + 1),
         "empty": s.empty,
         "fmt": dict(s.fmt),
         "vals": sorted(s.vals),
         "map_n": int(getattr(s, "map_n", 0)),
-        "map_val": serialize_S(getattr(s, "map_val", None)),
+        "map_val": serialize_S(getattr(s, "map_val", None), _depth + 1),
         "keykind": dict(getattr(s, "keykind", {})),
     }
     return out
 
 
-def deserialize_S(data: dict[str, Any] | None) -> S | None:
-    if not data:
+def deserialize_S(data: dict[str, Any] | None, _depth: int = 0) -> S | None:
+    if not data or _depth >= _MAX_DEPTH:
         return None
     s = S()
     s.n = int(data.get("n", 0))
     s.types = Counter({str(k): int(v) for k, v in data.get("types", {}).items()})
     s.fields = {
-        str(k): deserialize_S(v)
+        str(k): child
         for k, v in data.get("fields", {}).items()
-        if v is not None
+        if v is not None and (child := deserialize_S(v, _depth + 1)) is not None
     }
-    s.elem = deserialize_S(data.get("elem"))
+    s.elem = deserialize_S(data.get("elem"), _depth + 1)
     s.empty = int(data.get("empty", 0))
     s.fmt = Counter({str(k): int(v) for k, v in data.get("fmt", {}).items()})
     s.vals = set(data.get("vals", []))
     if hasattr(s, "map_n"):
         s.map_n = int(data.get("map_n", 0))
     if hasattr(s, "map_val"):
-        s.map_val = deserialize_S(data.get("map_val"))
+        s.map_val = deserialize_S(data.get("map_val"), _depth + 1)
     if hasattr(s, "keykind"):
         s.keykind = Counter({str(k): int(v) for k, v in data.get("keykind", {}).items()})
     return s
@@ -273,11 +369,16 @@ class ForgeStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -346,17 +447,15 @@ class ForgeStore:
         if env_tok:
             return env_tok
         with self._connect() as conn:
+            tok = secrets.token_urlsafe(32)
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES('pairing_token', ?)",
+                (tok,),
+            )
             row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'pairing_token'"
             ).fetchone()
-            if row:
-                return str(row["value"])
-            tok = secrets.token_urlsafe(32)
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES('pairing_token', ?)",
-                (tok,),
-            )
-            return tok
+            return str(row["value"]) if row else tok
 
     def _row_to_record(self, row: sqlite3.Row) -> EndpointRecord:
         return EndpointRecord(
@@ -555,22 +654,23 @@ class ForgeStore:
     ) -> None:
         now = time.time()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO drift_events (
-                    endpoint_id, ts, http_status, drift_score, drift_status, violations_json, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    endpoint_id,
-                    now,
-                    http_status,
-                    float(drift_score),
-                    drift_status,
-                    json.dumps(violations),
-                    note,
-                ),
-            )
+            if float(drift_score) > 0.0 or drift_status != "OK":
+                conn.execute(
+                    """
+                    INSERT INTO drift_events (
+                        endpoint_id, ts, http_status, drift_score, drift_status, violations_json, note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        endpoint_id,
+                        now,
+                        http_status,
+                        float(drift_score),
+                        drift_status,
+                        json.dumps(violations),
+                        note,
+                    ),
+                )
             conn.execute(
                 """
                 UPDATE endpoints
@@ -609,3 +709,24 @@ class ForgeStore:
                 }
                 for r in rows
             ]
+
+    def reset_endpoint_schema(self, endpoint_id: str) -> bool:
+        """Reset compiled response schema and DriftMonitor so the endpoint can re-baseline cleanly."""
+        now = time.time()
+        fresh_dm = json.dumps(serialize_drift(DriftMonitor()))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE endpoints
+                SET res_schema_json = NULL,
+                    res_skeleton_json = NULL,
+                    drift_state_json = ?,
+                    drift_status = 'OK',
+                    last_drift_score = 0.0,
+                    unreplayable = 0,
+                    last_seen = ?
+                WHERE id = ?
+                """,
+                (fresh_dm, now, endpoint_id),
+            )
+            return cur.rowcount > 0
