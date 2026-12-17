@@ -310,7 +310,7 @@ class WSBridge:
         filtered_q = {
             k: raw_qs[k][0]
             for k in raw_qs
-            if raw_qs[k] and (not allowed_q or k in allowed_q)
+            if raw_qs[k] and k in allowed_q
         }
         safe_q = strip_sensitive_query(filtered_q)
         safe_headers = strip_sensitive_headers(msg.get("req_headers") or msg.get("headers"))
@@ -412,7 +412,7 @@ class WSBridge:
 
         # Strip synthetic GraphQL #OpName suffix before building HTTP URL
         http_path = path.split("#", 1)[0]
-        scheme = "http" if host.startswith(("localhost", "127.0.0.1")) else "https"
+        scheme = "https"
         origin = f"{scheme}://{host}"
         qs = urlencode(query, doseq=True) if query else ""
         full_url = f"{origin}{http_path}" + (f"?{qs}" if qs else "")

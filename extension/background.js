@@ -24,7 +24,14 @@ const isOrigin = (s) => { try { return typeof s === 'string' && new URL(s).origi
 function sendWS(obj) {
   let raw;
   try { raw = JSON.stringify(obj); } catch (_) { return true; }
-  if (raw.length > MAX_WS_PAYLOAD) return true;
+  if (raw.length > MAX_WS_PAYLOAD) {
+    if (obj && obj.type === 'REPLAY_RESULT' && typeof obj.req_id === 'string') {
+      const errRaw = JSON.stringify({ type: 'REPLAY_RESULT', req_id: obj.req_id, status: 0, body: null, error: 'response_too_large' });
+      if (ws && ws.readyState === WebSocket.OPEN && authed) { ws.send(errRaw); return true; }
+      return false;
+    }
+    return true;
+  }
   if (ws && ws.readyState === WebSocket.OPEN && authed) { ws.send(raw); return true; }
   return false;
 }

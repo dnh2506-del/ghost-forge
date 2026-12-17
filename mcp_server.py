@@ -30,7 +30,7 @@ from forge_store import (
     summarize_S,
 )
 from sniffer_core import drift_score, evaluate
-from ws_bridge import WSBridge
+from ws_bridge import WSBridge, _is_error_payload
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "ghost-forge", "version": "0.1.1"}
@@ -116,11 +116,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "headers": {
                     "type": "object",
                     "description": "Optional non-sensitive request headers (Cookie/Auth are stripped).",
-                },
-                "allow_mutation": {
-                    "type": "boolean",
-                    "description": "Explicitly confirm a non-GET call (requires server --allow-mutations).",
-                    "default": False,
                 },
             },
         },
@@ -278,16 +273,7 @@ class MCPServer:
                         "Restart server with --allow-mutations only if you intentionally need write calls."
                     ),
                 }
-            allow_mut = args.get("allow_mutation", False)
-            if not (isinstance(allow_mut, bool) and allow_mut is True):
-                return {
-                    "blocked": True,
-                    "reason": "MUTATION_CONFIRMATION_REQUIRED",
-                    "message": (
-                        f"Endpoint {ep.method} {ep.path_template} is a write operation. "
-                        "Pass boolean allow_mutation=true to confirm."
-                    ),
-                }
+
 
         # 2) Build concrete path from path_template with traversal guard and single-pass substitution
         missing = [p for p in ep.path_params() if p not in path_params]
@@ -354,11 +340,15 @@ class MCPServer:
 
         # Cap payload returned to LLM to prevent context flooding
         serialized_data = json.dumps(parsed_body, ensure_ascii=False)
+        serialized_bytes = serialized_data.encode("utf-8")
         data_truncated = False
         returned_data: Any = parsed_body
-        if len(serialized_data.encode("utf-8")) > MAX_RESPONSE_BYTES:
+        if len(serialized_bytes) > MAX_RESPONSE_BYTES:
             data_truncated = True
-            returned_data = serialized_data[:MAX_RESPONSE_BYTES] + "... [TRUNCATED]"
+            returned_data = (
+                serialized_bytes[:MAX_RESPONSE_BYTES].decode("utf-8", errors="ignore")
+                + "... [TRUNCATED]"
+            )
 
         result: dict[str, Any] = {
             "endpoint_id": ep.id,
@@ -398,7 +388,7 @@ class MCPServer:
 
         # 6) Real-time sniffer_core Drift evaluation on JSON response (re-fetch ep to avoid lost updates)
         fresh_ep = self.store.get_endpoint(ep.id) or ep
-        if 200 <= status < 300 and fresh_ep.res_schema is not None and not isinstance(parsed_body, str):
+        if 200 <= status < 300 and fresh_ep.res_schema is not None and not isinstance(parsed_body, str) and not _is_error_payload(parsed_body):
             safe_body = scrub_sensitive_payload(parsed_body)
             viols = evaluate(fresh_ep.res_schema, safe_body)
             d_score = drift_score(viols)

@@ -24,6 +24,9 @@ from ws_bridge import WSBridge
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
+    if args.min_fanout < 2:
+        print("Error: --min-fanout must be >= 2.", file=sys.stderr)
+        return 1
     missing = [p for p in args.har_files if not Path(p).is_file()]
     if missing:
         print(f"Loi: Khong tim thay file HAR: {', '.join(missing)}", file=sys.stderr)
@@ -92,7 +95,9 @@ async def _run_serve(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     try:
         return asyncio.run(_run_serve(args))
-    except RuntimeError as exc:
+    except KeyboardInterrupt:
+        return 0
+    except (RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

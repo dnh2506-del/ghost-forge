@@ -41,7 +41,7 @@ _SENSITIVE_HEADER_EXACT = frozenset({
 })
 
 _SENSITIVE_KEY_RX = re.compile(
-    r"(auth|token|cookie|secret|session|passwd|password|credential|api[-_]?key|csrf|xsrf|(?<![a-z])sig(?![a-z])|signature|jwt|bearer|otp|pin|private[-_]?key)",
+    r"(?<![a-z])(auth|authorization|token|access[-_]?token|refresh[-_]?token|id[-_]?token|cookie|secret|session|session[-_]?id|passwd|password|credential|api[-_]?key|csrf|xsrf|sig|signature|jwt|bearer|otp|pin|private[-_]?key)(?![a-z])",
     re.I,
 )
 
@@ -73,16 +73,24 @@ _SENSITIVE_HOST_LABEL_RX = re.compile(
 )
 
 _PRIVATE_IP_RX = re.compile(
-    r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|169\.254\.|0\.0\.0\.0)",
+    r"^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|169\.254\.|0\.0\.0\.0|::1$|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:|fe80:)",
+    re.I,
 )
 
 _MAX_DEPTH = 32
 
 
 def is_sensitive_host(host: str) -> bool:
-    """Server-side defense-in-depth blocklist for AI, Auth, Cloud, Banking, and LAN hosts."""
-    h = (host or "").strip().lower().split(":", 1)[0]
+    """Server-side defense-in-depth blocklist for AI, Auth, Cloud, Banking, loopback, and LAN hosts."""
+    h = (host or "").strip().lower()
+    if h.startswith("["):
+        h = h[1:].split("]", 1)[0]
+    else:
+        if h.count(":") == 1:
+            h = h.split(":", 1)[0]
     if not h:
+        return True
+    if h == "localhost" or h.endswith((".localhost", ".local", ".internal")):
         return True
     if _PRIVATE_IP_RX.match(h):
         return True
@@ -618,15 +626,19 @@ class ForgeStore:
     ) -> list[EndpointRecord]:
         clauses: list[str] = []
         params: list[Any] = []
+        def _esc_like(val: str) -> str:
+            return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
         if host:
-            clauses.append("host LIKE ?")
-            params.append(f"%{host.lower()}%")
+            clauses.append("host LIKE ? ESCAPE '\\'")
+            params.append(f"%{_esc_like(host.lower())}%")
         if method:
             clauses.append("method = ?")
             params.append(method.upper())
         if search:
-            clauses.append("(path_template LIKE ? OR host LIKE ?)")
-            params.extend([f"%{search}%", f"%{search}%"])
+            esc = _esc_like(search)
+            clauses.append("(path_template LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\')")
+            params.extend([f"%{esc}%", f"%{esc}%"])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM endpoints {where} ORDER BY hit_count DESC, last_seen DESC LIMIT ?"
         params.append(int(limit))

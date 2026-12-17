@@ -30,6 +30,7 @@ from sniffer_core import (
     collapse,
     insert,
     name_params,
+    normalize_endpoint,
     skeleton,
     template,
     tname,
@@ -117,6 +118,7 @@ class ParsedEntry:
     req_body: Any
     res_body: Any
     shape: set[str]
+    gql_op: str | None = None
 
 
 def is_static_or_analytics(url: str) -> bool:
@@ -200,7 +202,10 @@ def parse_har_entry(entry: dict[str, Any]) -> ParsedEntry | None:
     if method in ("OPTIONS", "HEAD") or is_static_or_analytics(url):
         return None
 
-    status = int(res.get("status") or 0)
+    try:
+        status = int(res.get("status") or 0)
+    except (TypeError, ValueError):
+        return None
     if status < 200 or status >= 300:
         return None
 
@@ -213,32 +218,36 @@ def parse_har_entry(entry: dict[str, Any]) -> ParsedEntry | None:
     if res_body is None:
         return None
 
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if not host or is_sensitive_host(host):
-        return None
-    if parsed.port and parsed.port not in (80, 443):
-        host = f"{host}:{parsed.port}"
-    segs = [s for s in parsed.path.split("/") if s]
-
-    raw_qs = parse_qs(parsed.query, keep_blank_values=False)
-    query_map: dict[str, Any] = {}
-    for k, vals in raw_qs.items():
-        if vals:
-            query_map[k] = _coerce_query_value(vals[0])
-    safe_query = strip_sensitive_query(query_map)
-
     req_body = None
     post_data = req.get("postData") or {}
     if isinstance(post_data, dict) and post_data.get("text"):
         req_body = _decode_json_body({"text": post_data.get("text")})
 
+    origin, clean_path, query_param_names, gql_op = normalize_endpoint(
+        method, url, req_body=req_body
+    )
+    parsed = urlparse(origin or url)
+    host = (parsed.hostname or "").lower()
+    if not host or is_sensitive_host(host):
+        return None
+    if parsed.port and parsed.port not in (80, 443):
+        host = f"{host}:{parsed.port}"
+    clean_path = clean_path or "/"
+    segs = [s for s in clean_path.split("/") if s]
+
+    raw_qs = parse_qs(urlparse(url).query, keep_blank_values=False)
+    allowed_q = set(query_param_names or [])
+    query_map: dict[str, Any] = {}
+    for k, vals in raw_qs.items():
+        if vals and k in allowed_q:
+            query_map[k] = _coerce_query_value(vals[0])
+    safe_query = strip_sensitive_query(query_map)
     safe_headers = strip_sensitive_headers(req.get("headers"))
 
     return ParsedEntry(
         host=host,
         method=method,
-        path=parsed.path or "/",
+        path=clean_path,
         segs=segs,
         status=status,
         req_headers=safe_headers,
@@ -246,6 +255,7 @@ def parse_har_entry(entry: dict[str, Any]) -> ParsedEntry | None:
         req_body=req_body,
         res_body=res_body,
         shape=response_shape(res_body),
+        gql_op=gql_op,
     )
 
 
@@ -286,7 +296,7 @@ def load_har_files(
         # Pass 2: Group entries by compiled path template and accumulate schemas
         by_tpl: dict[str, list[ParsedEntry]] = defaultdict(list)
         for pe in items:
-            tpl = name_params(template(root, pe.segs))
+            tpl = f"{pe.path}#{pe.gql_op}" if pe.gql_op else name_params(template(root, pe.segs))
             by_tpl[tpl].append(pe)
 
         for tpl, group_items in by_tpl.items():

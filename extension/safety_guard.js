@@ -25,6 +25,7 @@
     'console.cloud.google.com',
     'portal.azure.com',
     'drive.google.com',
+    'outlook.live.com',
     'outlook.office.com',
     'outlook.office365.com',
     'okta.com',
@@ -53,7 +54,7 @@
   ]);
 
   const HARD_BLOCK_REGEX = /(?:bank|pay\.|wallet|checkout|auth\.)/i;
-  const PRIVATE_LAN_IP_REGEX = /^(?:10(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2})$/;
+  const PRIVATE_LAN_IP_REGEX = /^(?:127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|10(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|169\.254(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|0\.0\.0\.0|::1|f[cd][0-9a-f]{2}:.*|fe80:.*)$/i;
 
   const CAUTION_DOMAINS = Object.freeze([
     'facebook.com',
@@ -69,8 +70,11 @@
     if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) return '';
     const raw = originOrUrl.trim();
     try {
-      const u = raw.includes('://') ? new URL(raw) : new URL('https://' + raw);
-      return u.hostname.toLowerCase().replace(/\.$/, '');
+      const urlStr = raw.includes('://')
+        ? raw
+        : (!raw.startsWith('[') && raw.indexOf(':') !== raw.lastIndexOf(':') ? 'https://[' + raw + ']' : 'https://' + raw);
+      const u = new URL(urlStr);
+      return u.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
     } catch (_) {
       return '';
     }
@@ -85,6 +89,10 @@
     return false;
   }
 
+  function isLocalHostname(host) {
+    return host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal');
+  }
+
   function isPrivateLanIp(host) {
     return PRIVATE_LAN_IP_REGEX.test(host);
   }
@@ -92,7 +100,7 @@
   function isHardBlocked(originOrUrl) {
     const host = extractHost(originOrUrl);
     if (!host) return false;
-    return matchesDomainList(host, HARD_BLOCKLIST) || HARD_BLOCK_REGEX.test(host) || isPrivateLanIp(host);
+    return matchesDomainList(host, HARD_BLOCKLIST) || HARD_BLOCK_REGEX.test(host) || isLocalHostname(host) || isPrivateLanIp(host);
   }
 
   function isCautionSite(originOrUrl) {
@@ -126,6 +134,7 @@
     SNIFF_TTL_MS,
     TTL_ALARM_PREFIX,
     extractHost,
+    isLocalHostname,
     isPrivateLanIp,
     isHardBlocked,
     isCautionSite,

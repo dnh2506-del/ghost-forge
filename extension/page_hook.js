@@ -344,7 +344,7 @@
       try {
         if (via === 'page') suppress.add(key);
         const f = via === 'page' ? window.fetch : nativeFetch;
-        res = await f.call(window, u.href, { method, headers, body, credentials: 'include', cache: 'no-store', signal: ac.signal });
+        res = await f.call(window, u.href, { method, headers, body, credentials: 'include', cache: 'no-store', redirect: 'error', signal: ac.signal });
       } catch (e) {
         return fail(ac.signal.aborted ? 'timeout' : 'fetch_error: ' + (e && e.message || e));
       } finally { clearTimeout(timer); suppress.delete(key); }

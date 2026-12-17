@@ -27,7 +27,7 @@ AI Agent (MCP stdio) <---> mcp_server.py <---> ws_bridge.py <---> sniffer_core.p
 - **Defense-in-Depth Live Bridge (`ws_bridge.py` + `extension/`)**:
   - Loopback-only (`127.0.0.1:8765`), `Origin: chrome-extension://` gate (optionally pinned to a single extension ID via `--allowed-ext-id`), constant-time Pairing Token handshake (`AUTH` -> `AUTH_OK`).
   - **Built-in Account & Financial Safety Guard**: Both the Chrome extension (`safety_guard.js`) and the Python server (`forge_store.is_sensitive_host`) block sensitive domains (AI platforms, email/SSO/cloud consoles, banking/crypto/payment sites, private LAN IPs). Sniffing is opt-in per origin and auto-disarms after 30 minutes (`chrome.alarms`).
-  - **Data Hygiene**: Sensitive request headers (only an explicit allow-list is retained), sensitive query/body keys, PII-like string values, and dynamic path segments in `sample_paths` are scrubbed before persisting to `forge.db`.
+  - **Data Hygiene**: Best-effort PII minimization: only an explicit allow-list of request headers is retained, sensitive query/body keys and dynamic path segments are scrubbed before writing to `forge.db`. Note that `call_live_api` returns the live upstream JSON response (capped at 128 KiB) directly to your local MCP client.
   - **Read-Only Default**: `call_live_api` allows `GET` only by default, enforces a per-host rate limit (`1 req / 1.5s`), blocks path traversal (`..` / `%2e`), caps response size returned to the LLM, and runs `DriftMonitor` + `401/403 Auth Expired` checks on every call.
 - **OpenTabs Exporter (`opentabs_exporter.py`)**: Compiles `forge.db` schemas into a standalone `opentabs-plugin-*` TypeScript + Zod package.
 
