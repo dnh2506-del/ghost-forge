@@ -66,6 +66,24 @@
   const SNIFF_TTL_MS = 30 * 60 * 1000;
   const TTL_ALARM_PREFIX = 'gs-ttl:';
 
+  const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+    'com.vn', 'net.vn', 'org.vn', 'edu.vn', 'gov.vn',
+    'co.uk', 'org.uk', 'ac.uk',
+    'com.au', 'net.au', 'org.au',
+    'co.jp', 'ne.jp', 'or.jp',
+    'com.sg', 'com.tw', 'com.hk', 'co.kr', 'co.in',
+    'com.br', 'com.mx', 'co.nz', 'com.id', 'com.my', 'com.ph', 'com.th',
+  ]);
+
+  const SHARED_HOSTING_SUFFIXES = Object.freeze([
+    'github.io', 'gitlab.io', 'vercel.app', 'netlify.app', 'pages.dev',
+    'web.app', 'firebaseapp.com', 'herokuapp.com', 'appspot.com',
+    'azurewebsites.net', 'cloudfront.net', 'workers.dev', 'onrender.com',
+    'fly.dev', 'railway.app',
+  ]);
+
+  const IPV4_REGEX = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
   function extractHost(originOrUrl) {
     if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) return '';
     const raw = originOrUrl.trim();
@@ -120,10 +138,32 @@
   }
 
   function remainingMinutes(site, now) {
-    if (!site || typeof site.expiresAt !== 'number') return null;
+    if (!site || typeof site !== 'object' || typeof site.expiresAt !== 'number') return null;
     const ms = site.expiresAt - (now === undefined ? Date.now() : now);
     if (ms <= 0) return 0;
     return Math.max(1, Math.ceil(ms / 60000));
+  }
+
+  function registrableSite(originOrUrl) {
+    const host = extractHost(originOrUrl);
+    if (!host || isLocalHostname(host) || isPrivateLanIp(host) || IPV4_REGEX.test(host) || host.includes(':')) {
+      return '';
+    }
+    if (matchesDomainList(host, SHARED_HOSTING_SUFFIXES)) return '';
+    const labels = host.split('.').filter(Boolean);
+    if (labels.length < 2) return '';
+    const lastTwo = labels.slice(-2).join('.');
+    if (MULTI_PART_PUBLIC_SUFFIXES.has(lastTwo)) {
+      return labels.length >= 3 ? labels.slice(-3).join('.') : '';
+    }
+    return lastTwo;
+  }
+
+  function isSameRegistrableSite(originA, originB) {
+    if (isHardBlocked(originA) || isHardBlocked(originB)) return false;
+    const siteA = registrableSite(originA);
+    const siteB = registrableSite(originB);
+    return !!(siteA && siteB && siteA === siteB);
   }
 
   root.HARD_BLOCKLIST = HARD_BLOCKLIST;
@@ -138,6 +178,8 @@
     isPrivateLanIp,
     isHardBlocked,
     isCautionSite,
+    registrableSite,
+    isSameRegistrableSite,
     ttlAlarmName,
     isExpired,
     remainingMinutes,

@@ -98,7 +98,8 @@ $('toggle').addEventListener('click', async () => {
     try { await chrome.permissions.remove({ origins: [patternOf(origin)] }); } catch (_) {}
   }
   say('');
-  if (state.tab && state.tab.id != null) chrome.tabs.reload(state.tab.id);   // hook chỉ gắn vào lần tải trang mới
+  try { await chrome.runtime.sendMessage({ __gs: 'sync_scripts' }); } catch (_) {}
+  if (state.tab && state.tab.id != null) chrome.tabs.reload(state.tab.id);   // doi background dang ky xong hook roi moi reload
   load();
 });
 

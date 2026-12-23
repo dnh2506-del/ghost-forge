@@ -21,13 +21,20 @@ Calls sniffer_core.normalize_endpoint(method, url, req_body=None) expecting the 
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import ctypes
 import hmac
 import http
 import json
 import logging
+import logging.handlers
+import os
+from pathlib import Path
 import re
 import sys
+import tempfile
+import time
 import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -61,8 +68,375 @@ except ImportError:  # Fallback for older websockets (10.x - 12.x)
 
 log = logging.getLogger("forge.ws_bridge")
 
-
 MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024  # 8 MiB cap to avoid 1009 disconnects on large JSON payloads
+LOG_MAX_BYTES = 524288  # 512 KiB rotating log cap
+LOG_BACKUP_COUNT = 2
+DEFAULT_IDLE_TIMEOUT = 1800.0
+
+ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0x00000000
+
+_REDACT_HEADER_PATTERNS = (
+    # JSON / Python dict style: "Authorization": "Bearer ...", 'Set-Cookie': '...'
+    re.compile(
+        r"""(["']?(?:authorization|proxy-authorization|set-cookie|cookie|x-forge-token)["']?\s*:\s*)(["'])(.*?)\2""",
+        re.IGNORECASE,
+    ),
+    # Header line / exception text style: Authorization: Bearer xxx, Cookie: a=1; b=2, Set-Cookie: sid=xxx; Path=/
+    re.compile(
+        r"""(\b(?:authorization|proxy-authorization|set-cookie|cookie|x-forge-token)\s*:\s*)([^\r\n,}"']+)""",
+        re.IGNORECASE,
+    ),
+    # Key=value style: Authorization=Bearer ..., Cookie=sid=123
+    re.compile(
+        r"""(\b(?:authorization|proxy-authorization|set-cookie|cookie|x-forge-token)\s*=\s*)([^\s\r\n,&;"']+)""",
+        re.IGNORECASE,
+    ),
+    # URL query token style: ?token=abc or &token=abc
+    re.compile(
+        r"""([?&]token=)([^&\s\r\n"']+)""",
+        re.IGNORECASE,
+    ),
+)
+
+_KERNEL32_CACHE: Any = None
+
+
+def ensure_safe_stdio() -> None:
+    """Redirect None stdio streams to os.devnull for pythonw.exe safety (call before parse_args)."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
+
+
+def _safe_stderr_print(msg: str) -> None:
+    if sys.stderr is not None:
+        try:
+            print(msg, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+
+class RedactingFormatter(logging.Formatter):
+    """Logging formatter that redacts pairing_token and sensitive headers on final output incl. tracebacks."""
+
+    def __init__(
+        self,
+        fmt: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt: str | None = None,
+        secrets: list[str] | None = None,
+    ) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._secrets: list[str] = []
+        if secrets:
+            for item in secrets:
+                self.add_secret(item)
+
+    def add_secret(self, secret: str | None) -> None:
+        if secret and isinstance(secret, str) and secret not in self._secrets:
+            self._secrets.append(secret)
+            # Replace longer secrets first to avoid partial prefix masking.
+            self._secrets.sort(key=len, reverse=True)
+
+    def redact(self, text: str) -> str:
+        out = text
+        for secret in self._secrets:
+            if secret in out:
+                out = out.replace(secret, "[REDACTED_TOKEN]")
+        # Apply quoted dict/JSON pattern first, then unquoted header/query patterns.
+        out = _REDACT_HEADER_PATTERNS[0].sub(r"\1\2[REDACTED]\2", out)
+        out = _REDACT_HEADER_PATTERNS[1].sub(r"\1[REDACTED]", out)
+        out = _REDACT_HEADER_PATTERNS[2].sub(r"\1[REDACTED]", out)
+        out = _REDACT_HEADER_PATTERNS[3].sub(r"\1[REDACTED]", out)
+        return out
+
+    def format(self, record: logging.LogRecord) -> str:
+        rendered = super().format(record)
+        return self.redact(rendered)
+
+
+def configure_bridge_logging(
+    log_file: str | Path | None,
+    secrets_to_redact: list[str] | None = None,
+) -> tuple[logging.Logger, RedactingFormatter, list[logging.Handler]]:
+    """Configure rotating file logging (512 KiB, 2 backups) with final-output redaction."""
+    logger = logging.getLogger("forge.ws_bridge")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    formatter = RedactingFormatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        secrets=secrets_to_redact,
+    )
+    attached: list[logging.Handler] = []
+    if log_file:
+        path = Path(log_file)
+        if path.parent and str(path.parent) != "":
+            path.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(
+            str(path),
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(formatter)
+        logger.addHandler(fh)
+        attached.append(fh)
+    return logger, formatter, attached
+
+
+def _close_handlers(logger: logging.Logger, handlers: list[logging.Handler]) -> None:
+    for h in handlers:
+        try:
+            h.flush()
+            h.close()
+        except Exception:
+            pass
+        try:
+            logger.removeHandler(h)
+        except Exception:
+            pass
+
+
+def install_exception_hooks(logger: logging.Logger) -> Any:
+    """Install sys.excepthook so uncaught exceptions go to bridge.log; returns previous hook."""
+    prev_hook = sys.excepthook
+
+    def _hook(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            prev_hook(exc_type, exc_value, exc_tb)
+            return
+        logger.error("Uncaught exception", exc_info=(exc_type, exc_value, exc_tb))
+
+    sys.excepthook = _hook
+    return prev_hook
+
+
+def install_asyncio_exception_handler(
+    loop: asyncio.AbstractEventLoop,
+    logger: logging.Logger,
+) -> None:
+    """Install asyncio loop exception handler so uncaught async errors are logged."""
+
+    def _handler(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        msg = context.get("message") or "Unhandled asyncio exception"
+        exc = context.get("exception")
+        if exc is not None:
+            logger.error(
+                "Asyncio error: %s",
+                msg,
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+        else:
+            logger.error("Asyncio error: %s", msg)
+
+    loop.set_exception_handler(_handler)
+
+
+def _get_kernel32() -> Any:
+    """Return kernel32 WinDLL(use_last_error=True) with explicit 64-bit safe signatures."""
+    global _KERNEL32_CACHE
+    if _KERNEL32_CACHE is not None:
+        return _KERNEL32_CACHE
+    if sys.platform != "win32":
+        raise RuntimeError("Win32 kernel32 API chi kha dung tren Windows.")
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+
+    k32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    k32.CreateEventW.restype = wintypes.HANDLE
+
+    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenEventW.restype = wintypes.HANDLE
+
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.SetEvent.restype = wintypes.BOOL
+
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    _KERNEL32_CACHE = k32
+    return k32
+
+
+def _unix_lock_path(port: int) -> Path:
+    return Path(tempfile.gettempdir()) / f"ghost_forge_bridge_{int(port)}.lock"
+
+
+def _unix_stop_path(port: int) -> Path:
+    return Path(tempfile.gettempdir()) / f"ghost_forge_bridge_{int(port)}.stop"
+
+
+class BridgeSingletonLock:
+    """Process singleton lock per port (Win32 named mutex or fcntl.flock fallback)."""
+
+    def __init__(self, port: int) -> None:
+        self.port = int(port)
+        self.name = f"Local\\GhostForgeBridge_{self.port}"
+        self._handle: int | None = None
+        self._fd: Any = None
+        self.acquired = False
+
+    def acquire(self) -> bool:
+        if self.acquired:
+            return True
+        if sys.platform == "win32":
+            k32 = _get_kernel32()
+            ctypes.set_last_error(0)
+            handle = k32.CreateMutexW(None, False, self.name)
+            err = ctypes.get_last_error()
+            if not handle:
+                raise OSError(err, f'Khong the tao Mutex "{self.name}" (error={err}).')
+            if err == ERROR_ALREADY_EXISTS:
+                k32.CloseHandle(handle)
+                return False
+            self._handle = handle
+            self.acquired = True
+            return True
+
+        import fcntl
+
+        lock_path = _unix_lock_path(self.port)
+        fh = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            return False
+        self._fd = fh
+        self.acquired = True
+        return True
+
+    def release(self) -> None:
+        if not self.acquired:
+            return
+        if sys.platform == "win32":
+            if self._handle is not None:
+                try:
+                    _get_kernel32().CloseHandle(self._handle)
+                except Exception:
+                    pass
+                self._handle = None
+        else:
+            if self._fd is not None:
+                try:
+                    import fcntl
+
+                    fcntl.flock(self._fd.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    self._fd.close()
+                except Exception:
+                    pass
+                self._fd = None
+        self.acquired = False
+
+    def __enter__(self) -> BridgeSingletonLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+class BridgeStopSignal:
+    """Clean cross-process stop signal (Win32 named Event or temp marker file fallback)."""
+
+    def __init__(self, port: int) -> None:
+        self.port = int(port)
+        self.name = f"Local\\GhostForgeBridgeStop_{self.port}"
+        self._handle: int | None = None
+        self._stop_path = _unix_stop_path(self.port)
+
+    def open(self) -> None:
+        if sys.platform == "win32":
+            k32 = _get_kernel32()
+            ctypes.set_last_error(0)
+            handle = k32.CreateEventW(None, True, False, self.name)
+            if not handle:
+                err = ctypes.get_last_error()
+                raise OSError(err, f'Khong the tao Event "{self.name}" (error={err}).')
+            self._handle = handle
+        else:
+            try:
+                if self._stop_path.exists():
+                    self._stop_path.unlink()
+            except OSError:
+                pass
+
+    def is_set(self) -> bool:
+        if sys.platform == "win32":
+            if self._handle is None:
+                return False
+            return _get_kernel32().WaitForSingleObject(self._handle, 0) == WAIT_OBJECT_0
+        return self._stop_path.exists()
+
+    def close(self) -> None:
+        if sys.platform == "win32":
+            if self._handle is not None:
+                try:
+                    _get_kernel32().CloseHandle(self._handle)
+                except Exception:
+                    pass
+                self._handle = None
+        else:
+            try:
+                if self._stop_path.exists():
+                    self._stop_path.unlink()
+            except OSError:
+                pass
+
+
+def signal_bridge_stop(port: int) -> bool:
+    """Signal a running standalone Bridge on `port` to shut down cleanly.
+
+    Returns True if a running Bridge event/lock was found and signaled, else False.
+    """
+    port_i = int(port)
+    if sys.platform == "win32":
+        k32 = _get_kernel32()
+        name = f"Local\\GhostForgeBridgeStop_{port_i}"
+        ctypes.set_last_error(0)
+        handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, name)
+        if not handle:
+            return False
+        try:
+            return bool(k32.SetEvent(handle))
+        finally:
+            k32.CloseHandle(handle)
+
+    import fcntl
+
+    lock_path = _unix_lock_path(port_i)
+    if not lock_path.exists():
+        return False
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _unix_stop_path(port_i).write_text("stop", encoding="utf-8")
+        return True
+    else:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+    finally:
+        fh.close()
 
 
 def _is_error_payload(body: Any) -> bool:
@@ -101,22 +475,50 @@ class WSBridge:
         port: int = 8765,
         pairing_token: str | None = None,
         allowed_ext_id: str | None = None,
+        idle_timeout: float = 0.0,
     ) -> None:
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError(f"Refusing non-loopback bind host: {host}")
+        idle_val = float(idle_timeout)
+        if idle_val < 0:
+            raise ValueError(f"idle_timeout must be >= 0 (got {idle_timeout})")
         self.store = store
         self.host = host
         self.port = port
         self.pairing_token = store.get_or_create_pairing_token(pairing_token)
         self.allowed_ext_id = allowed_ext_id.strip() if allowed_ext_id else None
+        self.idle_timeout = idle_val
 
         self._server: Any = None
         self._clients: set[Any] = set()
         self._pending_replays: dict[str, tuple[asyncio.Future[dict[str, Any]], Any]] = {}
+        self.last_activity_ts: float = time.monotonic()
 
     @property
     def connected_clients(self) -> int:
         return len(self._clients)
+
+    @property
+    def actual_port(self) -> int:
+        if self._server is not None and getattr(self._server, "sockets", None):
+            try:
+                return int(self._server.sockets[0].getsockname()[1])
+            except Exception:
+                pass
+        return int(self.port)
+
+    def touch_activity(self) -> None:
+        """Record real business activity (CAPTURED_API / REPLAY_FETCH / REPLAY_RESULT)."""
+        self.last_activity_ts = time.monotonic()
+
+    def is_idle(self, now: float | None = None) -> bool:
+        """Return True only when idle_timeout > 0, expired, and no replays are pending."""
+        if self.idle_timeout <= 0:
+            return False
+        if self._pending_replays:
+            return False
+        current = time.monotonic() if now is None else now
+        return (current - self.last_activity_ts) >= self.idle_timeout
 
     def _validate_origin(self, origin: str | None) -> tuple[bool, str]:
         if not origin:
@@ -202,7 +604,9 @@ class WSBridge:
             await websocket.send(json.dumps({"type": "AUTH_OK"}))
 
         self._clients.add(websocket)
-        log.info("Chrome extension connected (active=%d)", len(self._clients))
+        auth_msg = f"[WSBridge] AUTH_OK - Chrome extension da ket noi (active={len(self._clients)})"
+        log.info(auth_msg)
+        _safe_stderr_print(auth_msg)
         try:
             async for raw in websocket:
                 try:
@@ -234,6 +638,7 @@ class WSBridge:
             return
 
         if mtype == "REPLAY_RESULT":
+            self.touch_activity()
             req_id = str(msg.get("req_id") or "")
             entry = self._pending_replays.pop(req_id, None)
             if entry is not None:
@@ -243,8 +648,16 @@ class WSBridge:
             return
 
         if mtype == "CAPTURED_API":
+            self.touch_activity()
             result = self.ingest_captured_api(msg)
             if result:
+                cap_msg = (
+                    f"[WSBridge] CAPTURED_API - {result['method']} "
+                    f"{result['host']}{result['path_template']} "
+                    f"(id={result['endpoint_id']}, drift={result['drift_status']})"
+                )
+                log.info(cap_msg)
+                _safe_stderr_print(cap_msg)
                 await websocket.send(json.dumps({"type": "CAPTURED_ACK", **result}))
             return
 
@@ -264,6 +677,7 @@ class WSBridge:
 
     def ingest_captured_api(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Process a CAPTURED_API message into forge.db and update DriftMonitor."""
+        self.touch_activity()
         url = str(msg.get("url") or "")
         method = str(msg.get("method") or "GET").upper()
         if method in ("OPTIONS", "HEAD") or is_static_or_analytics(url):
@@ -379,6 +793,8 @@ class WSBridge:
         )
         return {
             "endpoint_id": rec.id,
+            "host": rec.host,
+            "method": rec.method,
             "path_template": rec.path_template,
             "unreplayable": rec.unreplayable,
             "drift_status": drift_status,
@@ -427,6 +843,7 @@ class WSBridge:
             "body": body,
         }
         try:
+            self.touch_activity()
             await ws.send(json.dumps(payload))
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
@@ -454,17 +871,167 @@ class WSBridge:
             raise RuntimeError(
                 f"Cannot bind ws://{self.host}:{self.port} ({exc}). "
                 "Another ghost-forge instance may already be running on this port. "
-                "Stop the other process or pass --port <port>."
+                f"Stop it with 'python cli.py stop --port {self.port}' or pass --port <port>."
             ) from exc
-        print(
-            f"[WSBridge] Listening on ws://{self.host}:{self.port} "
-            "(Origin: chrome-extension://*, run 'python cli.py token' to view pairing token)",
-            file=sys.stderr,
-            flush=True,
+        self.last_activity_ts = time.monotonic()
+        msg = (
+            f"[WSBridge] Listening on ws://{self.host}:{self.actual_port} "
+            "(Origin: chrome-extension://*, run 'python cli.py token' to view pairing token)"
         )
+        log.info(msg)
+        _safe_stderr_print(msg)
 
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+
+
+async def _run_standalone_bridge_async(
+    *,
+    db_path: str | Path,
+    host: str,
+    port: int,
+    pairing_token: str | None,
+    allowed_ext_id: str | None,
+    idle_timeout: float,
+    log_file: str | Path | None,
+) -> int:
+    logger, formatter, handlers = configure_bridge_logging(
+        log_file,
+        secrets_to_redact=[pairing_token] if pairing_token else None,
+    )
+    prev_hook = install_exception_hooks(logger)
+    lock = BridgeSingletonLock(port)
+    stop_signal = BridgeStopSignal(port)
+    bridge: WSBridge | None = None
+
+    try:
+        if not lock.acquire():
+            already_msg = (
+                f'Ghost Forge Bridge da dang chay tren cong {port} - thoat em (exit 0).'
+            )
+            logger.info(already_msg)
+            _safe_stderr_print(f"[WSBridge] {already_msg}")
+            return 0
+
+        store = ForgeStore(db_path)
+        bridge = WSBridge(
+            store,
+            host=host,
+            port=port,
+            pairing_token=pairing_token,
+            allowed_ext_id=allowed_ext_id,
+            idle_timeout=idle_timeout,
+        )
+        formatter.add_secret(bridge.pairing_token)
+        stop_signal.open()
+
+        loop = asyncio.get_running_loop()
+        install_asyncio_exception_handler(loop, logger)
+
+        await bridge.start()
+        logger.info(
+            'Bridge standalone khoi dong tren ws://%s:%d (idle_timeout=%.1fs). Chay "python cli.py token" de xem pairing token.',
+            bridge.host,
+            bridge.actual_port,
+            bridge.idle_timeout,
+        )
+
+        poll_interval = 0.1
+        if idle_timeout > 0:
+            poll_interval = max(0.02, min(0.1, idle_timeout / 10.0))
+
+        while True:
+            if stop_signal.is_set():
+                logger.info('Nhan tin hieu stop tren cong %d - dang dong Bridge sach se.', port)
+                break
+            if bridge.is_idle():
+                logger.info(
+                    'Bridge dat idle timeout (%.1fs, khong con hoat dong nghiep vu) - tu thoat em (exit 0).',
+                    bridge.idle_timeout,
+                )
+                break
+            await asyncio.sleep(poll_interval)
+        return 0
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Bridge nhan yeu cau ngat - dang dong sach se.")
+        return 0
+    except Exception:
+        logger.exception("Bridge dung do loi khong mong doi")
+        raise
+    finally:
+        if bridge is not None:
+            try:
+                await bridge.stop()
+            except Exception:
+                logger.exception("Loi khi dong WSBridge")
+        stop_signal.close()
+        lock.release()
+        sys.excepthook = prev_hook
+        _close_handlers(logger, handlers)
+
+
+def run_standalone_bridge(
+    *,
+    db_path: str | Path = "forge.db",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    pairing_token: str | None = None,
+    allowed_ext_id: str | None = None,
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+    log_file: str | Path | None = None,
+) -> int:
+    """Run standalone WSBridge with singleton lock, stop signal, rotating log, and idle exit."""
+    ensure_safe_stdio()
+    return asyncio.run(
+        _run_standalone_bridge_async(
+            db_path=db_path,
+            host=host,
+            port=port,
+            pairing_token=pairing_token,
+            allowed_ext_id=allowed_ext_id,
+            idle_timeout=idle_timeout,
+            log_file=log_file,
+        )
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone CLI entry point (pythonw-safe)."""
+    ensure_safe_stdio()
+    parser = argparse.ArgumentParser(
+        prog="ws_bridge",
+        description="Run standalone Ghost Forge WebSocket Bridge.",
+    )
+    parser.add_argument("--db", default="forge.db", help="SQLite DB path (default: forge.db).")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8765, help="WebSocket port (default: 8765).")
+    parser.add_argument("--token", default=None, help="Pairing token override.")
+    parser.add_argument("--allowed-ext-id", default=None, help="Optional Chrome Extension ID pin.")
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=DEFAULT_IDLE_TIMEOUT,
+        help="Auto-exit after idle seconds with no real activity (default: 1800, 0 to disable).",
+    )
+    parser.add_argument("--log-file", default="bridge.log", help="Rotating log file path (default: bridge.log).")
+    args = parser.parse_args(argv)
+    try:
+        return run_standalone_bridge(
+            db_path=args.db,
+            host=args.host,
+            port=args.port,
+            pairing_token=args.token,
+            allowed_ext_id=args.allowed_ext_id,
+            idle_timeout=args.idle_timeout,
+            log_file=args.log_file,
+        )
+    except (RuntimeError, ValueError) as exc:
+        _safe_stderr_print(f"Error: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

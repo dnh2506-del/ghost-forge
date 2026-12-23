@@ -1,6 +1,6 @@
-# ghost-forge
+# ghost-forge `v0.2.0`
 
-Deterministic browser API compiler, schema drift guard, OpenTabs plugin exporter, and local live-replay MCP bridge.
+Deterministic browser API compiler, offline Auto-Mock Server, 1-Click background Bridge shortcut, schema drift guard, OpenTabs plugin exporter, and local live-replay MCP bridge.
 
 `ghost-forge` turns undocumented web app JSON traffic (from `.har` files or passive Chrome MV3 sniffing) into:
 1. **Live MCP tools** (`list_live_endpoints`, `inspect_endpoint`, `call_live_api`) that execute same-origin `fetch()` calls inside your open Chrome tab.
@@ -29,6 +29,8 @@ AI Agent (MCP stdio) <---> mcp_server.py <---> ws_bridge.py <---> sniffer_core.p
   - **Built-in Account & Financial Safety Guard**: Both the Chrome extension (`safety_guard.js`) and the Python server (`forge_store.is_sensitive_host`) block sensitive domains (AI platforms, email/SSO/cloud consoles, banking/crypto/payment sites, private LAN IPs). Sniffing is opt-in per origin and auto-disarms after 30 minutes (`chrome.alarms`).
   - **Data Hygiene**: Best-effort PII minimization: only an explicit allow-list of request headers is retained, sensitive query/body keys and dynamic path segments are scrubbed before writing to `forge.db`. Note that `call_live_api` returns the live upstream JSON response (capped at 128 KiB) directly to your local MCP client.
   - **Read-Only Default**: `call_live_api` allows `GET` only by default, enforces a per-host rate limit (`1 req / 1.5s`), blocks path traversal (`..` / `%2e`), caps response size returned to the LLM, and runs `DriftMonitor` + `401/403 Auth Expired` checks on every call.
+- **Local Auto-Mock Server (`mock_server.py`)**: 100% Python stdlib HTTP server opening `forge.db` strictly read-only (`mode=ro`) to serve deterministic JSON Schema Draft-7 mock responses offline on `127.0.0.1:8766` (loopback-only Host check + CORS for localhost).
+- **1-Click Background Bridge Shortcut (`shortcut_win.py` + `ws_bridge.py`)**: Creates Windows `.lnk` shortcuts launching `pythonw.exe` silently with Win32 64-bit singleton Mutex, rotating redacted `bridge.log`, clean `stop` Named Event, and real-activity idle auto-exit (no Registry edits, no System Tray deps).
 - **OpenTabs Exporter (`opentabs_exporter.py`)**: Compiles `forge.db` schemas into a standalone `opentabs-plugin-*` TypeScript + Zod package.
 
 ## Requirements
@@ -101,6 +103,32 @@ If an upstream API legitimately changes its JSON schema and `DriftMonitor` marks
 python cli.py reset-schema <endpoint_id> --db forge.db
 ```
 
+### 5. Local Auto-Mock Server (Offline, 100% stdlib)
+
+Serve deterministic mock responses generated from compiled JSON Schema Draft-7 in `forge.db` (opened strictly read-only via SQLite URI `mode=ro`, safe to run alongside the live Bridge):
+
+```bash
+python cli.py mock [--db forge.db] [--port 8766] [--seed 42] [--domain <host>]
+```
+
+- Health check: `GET http://127.0.0.1:8766/__mock/health`
+- Route list: `GET http://127.0.0.1:8766/__mock/routes`
+- Seed is computed per `(seed, method, path_template)` with SHA-256 so responses are deterministic regardless of call order or `PYTHONHASHSEED`.
+- Security: binds strictly to `127.0.0.1`, rejects non-loopback `Host` headers (`403 Forbidden`), and allows CORS only for `http://localhost:*` and `http://127.0.0.1:*`.
+
+### 6. 1-Click Background Bridge Shortcut (Windows)
+
+Launch the standalone WebSocket Bridge silently via `pythonw.exe` (no console window, Win32 64-bit singleton Mutex, rotating `bridge.log` with secret redaction, and idle auto-exit after `1800s` without real `CAPTURED_API` / `REPLAY_FETCH` / `REPLAY_RESULT` traffic - `PING`/`PONG` does not reset idle):
+
+```bash
+python cli.py install-shortcut [--desktop-only | --startmenu-only] [--port 8765] [--idle-timeout 1800]
+python cli.py shortcut-status
+python cli.py uninstall-shortcut
+python cli.py stop [--port 8765]
+```
+
+*(Note: Background Bridge `--ws-only` and MCP stdio `cli.py serve` both default to port `8765`. Stop the background Bridge with `python cli.py stop --port 8765` before starting MCP on `8765`, or run one of them on a different `--port`. The `WSBridge` class itself defaults to `idle_timeout=0`, so MCP mode never auto-exits.)*
+
 ## Threat Model & Known Limitations
 
 - **Single-process WS Bridge**: `serve` binds `127.0.0.1:8765` inside the MCP server process. Running two MCP clients simultaneously on the same port will fail fast with a clear port-in-use error; pass `--port` or keep one active bridge.
@@ -113,10 +141,13 @@ python cli.py reset-schema <endpoint_id> --db forge.db
 - `sniffer_core.py`: Pure-Python deterministic core (templating, schema accumulator, JSON Schema export, drift monitor).
 - `forge_store.py`: SQLite persistence (`forge.db`), sensitive host/key/header scrubbing, and lossless `S` / `DriftMonitor` serialization.
 - `har_loader.py`: `.har` ingestion and static/tracking/secret filtering.
-- `ws_bridge.py`: Loopback WebSocket bridge (`AUTH`, `PING`/`PONG`, `CAPTURED_API`, `REPLAY_FETCH`, `REPLAY_RESULT`).
-- `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server.
+- `ws_bridge.py`: Loopback WebSocket bridge (`AUTH`, `PING`/`PONG`, `CAPTURED_API`, `REPLAY_FETCH`, `REPLAY_RESULT`), Win32 64-bit singleton lock, Named Event `stop`, rotating redacted `bridge.log`, `pythonw` safety, and idle auto-exit.
+- `mock_server.py`: 100% stdlib offline Auto-Mock HTTP server (`mode=ro` SQLite reader + deterministic Draft-7 mock generator).
+- `shortcut_win.py`: 100% stdlib Windows `.lnk` shortcut manager (`pythonw.exe`, COM `SpecialFolders`).
+- `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server (`v0.2.0`).
 - `opentabs_exporter.py`: OpenTabs TypeScript + Zod plugin generator.
-- `cli.py`: Unified CLI (`compile`, `export`, `serve`, `token`, `reset-schema`).
+- `cli.py`: Unified CLI (`compile`, `export`, `serve`, `mock`, `stop`, `install-shortcut`, `uninstall-shortcut`, `shortcut-status`, `token`, `reset-schema`, `--version`).
+- `tests/`: Offline `unittest` / `pytest`-compatible test suite (`test_mock_server.py`, `test_bridge_lifecycle.py`, `test_shortcut_win.py`).
 - `extension/`: Chrome Manifest V3 extension (`manifest.json`, `safety_guard.js`, `page_hook.js`, `content.js`, `background.js`, `popup.html`, `popup.js`, `icon.png`).
 
 ## License

@@ -32,3 +32,9 @@ Thumbs.db
 exported_plugin/
 __pycache__/
 *.db*
+
+# Rotating logs and test coverage artifacts
+*.log
+bridge.log*
+.coverage
+.coverage.*

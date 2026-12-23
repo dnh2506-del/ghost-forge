@@ -1,9 +1,14 @@
-"""Unified CLI for the deterministic API compiler, OpenTabs exporter, and Live MCP + WS Bridge.
+"""Unified CLI for the deterministic API compiler, Auto-Mock Server, OpenTabs exporter, and Live MCP + WS Bridge.
 
 Commands:
   python cli.py compile <file1.har> [file2.har ...] [--db forge.db] [--min-fanout 3]
   python cli.py export --target opentabs [--db forge.db] [--host domain] [--out ./export]
   python cli.py serve [--db forge.db] [--host 127.0.0.1] [--port 8765] [--rate-limit 1.5]
+  python cli.py mock [--db forge.db] [--port 8766] [--seed 42] [--domain <host>]
+  python cli.py stop [--port 8765]
+  python cli.py install-shortcut [--desktop-only | --startmenu-only] [--port 8765] [--idle-timeout 1800]
+  python cli.py uninstall-shortcut
+  python cli.py shortcut-status
   python cli.py token [--db forge.db]
   python cli.py reset-schema <endpoint_id> [--db forge.db]
 """
@@ -19,8 +24,25 @@ from pathlib import Path
 from forge_store import DEFAULT_DB_PATH, ForgeStore
 from har_loader import load_har_files
 from mcp_server import MCPServer
+from mock_server import DEFAULT_MOCK_HOST, DEFAULT_MOCK_PORT, DEFAULT_MOCK_SEED, run_mock_server
 from opentabs_exporter import export_opentabs_plugin
-from ws_bridge import WSBridge
+from shortcut_win import (
+    DEFAULT_BRIDGE_PORT,
+    DEFAULT_IDLE_TIMEOUT as DEFAULT_SHORTCUT_IDLE_TIMEOUT,
+    UnsupportedPlatformError,
+    install_shortcuts,
+    shortcut_status,
+    uninstall_shortcuts,
+)
+from ws_bridge import (
+    DEFAULT_IDLE_TIMEOUT,
+    WSBridge,
+    ensure_safe_stdio,
+    run_standalone_bridge,
+    signal_bridge_stop,
+)
+
+VERSION = "0.2.0"
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
@@ -64,12 +86,14 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 async def _run_serve(args: argparse.Namespace) -> int:
     store = ForgeStore(args.db)
+    # Embedded WSBridge inside MCPServer must never auto-exit on idle.
     bridge = WSBridge(
         store,
         host=args.host,
         port=args.port,
         pairing_token=args.token,
         allowed_ext_id=args.allowed_ext_id,
+        idle_timeout=0.0,
     )
     mcp = MCPServer(
         store,
@@ -80,11 +104,7 @@ async def _run_serve(args: argparse.Namespace) -> int:
 
     await bridge.start()
     try:
-        if args.ws_only:
-            print("[CLI] Running in --ws-only mode (Ctrl+C to stop)", file=sys.stderr, flush=True)
-            await asyncio.Future()
-        else:
-            await mcp.serve_stdio()
+        await mcp.serve_stdio()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
@@ -94,12 +114,93 @@ async def _run_serve(args: argparse.Namespace) -> int:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     try:
+        if args.ws_only:
+            return run_standalone_bridge(
+                db_path=args.db,
+                host=args.host,
+                port=args.port,
+                pairing_token=args.token,
+                allowed_ext_id=args.allowed_ext_id,
+                idle_timeout=args.idle_timeout,
+                log_file=args.log_file,
+            )
         return asyncio.run(_run_serve(args))
     except KeyboardInterrupt:
         return 0
-    except (RuntimeError, ValueError) as exc:
+    except (RuntimeError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def cmd_mock(args: argparse.Namespace) -> int:
+    try:
+        return run_mock_server(
+            args.db,
+            host=args.host,
+            port=args.port,
+            seed=args.seed,
+            domain=args.domain,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Loi: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    try:
+        signaled = signal_bridge_stop(args.port)
+    except OSError as exc:
+        print(f"Loi khi gui tin hieu stop cho cong {args.port}: {exc}", file=sys.stderr)
+        return 1
+    if signaled:
+        print(f'Da gui tin hieu dung sach cho Ghost Forge Bridge tren cong {args.port}.')
+    else:
+        print(f'Khong tim thay Ghost Forge Bridge dang chay tren cong {args.port}.')
+    return 0
+
+
+def cmd_install_shortcut(args: argparse.Namespace) -> int:
+    try:
+        summary = install_shortcuts(
+            desktop_only=args.desktop_only,
+            startmenu_only=args.startmenu_only,
+            port=args.port,
+            idle_timeout=args.idle_timeout,
+        )
+    except UnsupportedPlatformError as exc:
+        print(str(exc))
+        return 0
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Loi: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_uninstall_shortcut(_args: argparse.Namespace) -> int:
+    try:
+        summary = uninstall_shortcuts()
+    except UnsupportedPlatformError as exc:
+        print(str(exc))
+        return 0
+    except (RuntimeError, OSError) as exc:
+        print(f"Loi: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_shortcut_status(_args: argparse.Namespace) -> int:
+    try:
+        summary = shortcut_status()
+    except UnsupportedPlatformError as exc:
+        print(str(exc))
+        return 0
+    except (RuntimeError, OSError) as exc:
+        print(f"Loi: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_token(args: argparse.Namespace) -> int:
@@ -121,8 +222,9 @@ def cmd_reset_schema(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ghost-forge",
-        description="Deterministic HAR/Live API compiler -> OpenTabs Plugin & Live MCP Server.",
+        description="Deterministic HAR/Live API compiler -> Auto-Mock Server, OpenTabs Plugin & Live MCP Server.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # 1) compile
@@ -190,9 +292,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--ws-only",
         action="store_true",
-        help="Run only the WebSocket Bridge without reading MCP JSON-RPC from stdin.",
+        help="Run only the standalone WebSocket Bridge without reading MCP JSON-RPC from stdin.",
+    )
+    p_srv.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=DEFAULT_IDLE_TIMEOUT,
+        help="Idle auto-exit seconds for --ws-only mode (default: 1800, 0 to disable).",
+    )
+    p_srv.add_argument(
+        "--log-file",
+        default=None,
+        help="Rotating log file path for --ws-only mode (512 KiB, 2 backups).",
     )
     p_srv.set_defaults(func=cmd_serve)
+
+    # 3b) mock
+    p_mock = sub.add_parser(
+        "mock",
+        help="Run offline Local Auto-Mock Server reading forge.db in read-only mode.",
+    )
+    p_mock.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path (default: forge.db).")
+    p_mock.add_argument("--host", default=DEFAULT_MOCK_HOST, help="Loopback bind host (default: 127.0.0.1).")
+    p_mock.add_argument("--port", type=int, default=DEFAULT_MOCK_PORT, help="HTTP port (default: 8766).")
+    p_mock.add_argument("--seed", type=int, default=DEFAULT_MOCK_SEED, help="Deterministic mock seed (default: 42).")
+    p_mock.add_argument("--domain", default=None, help="Optional domain filter (exact host match).")
+    p_mock.set_defaults(func=cmd_mock)
+
+    # 3c) stop
+    p_stop = sub.add_parser(
+        "stop",
+        help="Send a clean shutdown signal to a running standalone Ghost Forge Bridge.",
+    )
+    p_stop.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Bridge WebSocket port (default: 8765).")
+    p_stop.set_defaults(func=cmd_stop)
+
+    # 3d) install-shortcut
+    p_isc = sub.add_parser(
+        "install-shortcut",
+        help="Create Windows .lnk shortcut(s) launching the background Bridge via pythonw.exe.",
+    )
+    grp = p_isc.add_mutually_exclusive_group()
+    grp.add_argument("--desktop-only", action="store_true", help="Create shortcut on Desktop only.")
+    grp.add_argument("--startmenu-only", action="store_true", help="Create shortcut in Start Menu Programs only.")
+    p_isc.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help="Bridge WebSocket port (default: 8765).")
+    p_isc.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=DEFAULT_SHORTCUT_IDLE_TIMEOUT,
+        help="Idle auto-exit timeout in seconds (default: 1800, 0 to disable).",
+    )
+    p_isc.set_defaults(func=cmd_install_shortcut)
+
+    # 3e) uninstall-shortcut
+    p_usc = sub.add_parser(
+        "uninstall-shortcut",
+        help="Remove Ghost Forge Bridge .lnk shortcut(s) from Desktop and Start Menu Programs.",
+    )
+    p_usc.set_defaults(func=cmd_uninstall_shortcut)
+
+    # 3f) shortcut-status
+    p_sst = sub.add_parser(
+        "shortcut-status",
+        help="Show status of Ghost Forge Bridge .lnk shortcut(s).",
+    )
+    p_sst.set_defaults(func=cmd_shortcut_status)
 
     # 4) token
     p_tok = sub.add_parser(
@@ -215,6 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_safe_stdio()
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):

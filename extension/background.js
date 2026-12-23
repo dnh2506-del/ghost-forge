@@ -2,7 +2,7 @@
 'use strict';
 
 importScripts('safety_guard.js');
-const { SNIFF_TTL_MS, TTL_ALARM_PREFIX, isHardBlocked, ttlAlarmName, isExpired } = GhostSafety;
+const { SNIFF_TTL_MS, TTL_ALARM_PREFIX, isHardBlocked, isSameRegistrableSite, ttlAlarmName, isExpired } = GhostSafety;
 
 const DEFAULTS = { token: '', wsUrl: 'ws://127.0.0.1:8765', origins: {} };   // origins: { "https://x.com": {allowUnsafe:false, expiresAt:0} }
 let cfgCache = null;
@@ -276,8 +276,12 @@ async function onCaptured(m, sender) {
   const c = await getCfg();
   const site = c.origins[origin];
   if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return; }
-  const targetSite = c.origins[targetOrigin];
-  if (!targetSite || isExpired(targetSite)) { if (targetSite) disarmOrigin(targetOrigin); return; }
+  if (targetOrigin !== origin) {
+    const targetSite = c.origins[targetOrigin];
+    const targetArmed = !!(targetSite && !isExpired(targetSite));
+    if (targetSite && isExpired(targetSite)) disarmOrigin(targetOrigin);
+    if (!targetArmed && !isSameRegistrableSite(origin, targetOrigin)) return;
+  }
   const out = {
     type: 'CAPTURED_API',
     method: String(m.method || 'GET'),
@@ -305,6 +309,11 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   if (!req || !req.__gs) return;
   if (req.__gs === 'hello') { onHello(sender).then(sendResponse, () => sendResponse({ sniff: false })); return true; }
   if (req.__gs === 'captured') { onCaptured(req.msg, sender); }
+  if (req.__gs === 'sync_scripts') {
+    cfgCache = null;
+    pruneAndSyncAlarms().then(syncScripts).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
 });
 
 // ------------------------------------------------------------------ chỉ inject hook vào site người dùng đã bật (tuần tự hóa để tránh Duplicate script ID)

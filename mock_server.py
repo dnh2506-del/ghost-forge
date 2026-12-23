@@ -1,0 +1,808 @@
+"""Local Auto-Mock Server (100% Python stdlib).
+
+Doc JSON Schema Draft-7 da bien dich tu `forge.db` o che do chi doc (`mode=ro`)
+va phuc vu mock API offline 100% tren loopback (`127.0.0.1`).
+
+Quy tac chon response schema va HTTP status code tu `forge.db`:
+- Response schema: giai ma `res_schema_json` bang `forge_store.deserialize_S`,
+  sau do bien dich sang JSON Schema Draft-7 bang `sniffer_core.to_json_schema`.
+  Neu `res_schema_json` rong hoac `s.n == 0`, fallback `{"type": "object", "properties": {}}`.
+- HTTP status code: doc `status_codes_json` (mang so nguyen). Neu co `200` thi
+  chon `200`; nguoc lai chon ma `2xx` nho nhat (`200 <= code < 300`); neu khong co
+  ma `2xx` hop le thi mac dinh `200`.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+import hashlib
+import html
+import http
+import http.server
+import json
+from pathlib import Path
+import random
+import re
+import sqlite3
+import sys
+from typing import Any
+from urllib.parse import urlsplit
+
+from forge_store import deserialize_S
+from sniffer_core import to_json_schema
+
+DEFAULT_MOCK_HOST = "127.0.0.1"
+DEFAULT_MOCK_PORT = 8766
+DEFAULT_MOCK_SEED = 42
+
+_HOST_LOOPBACK_RX = re.compile(
+    r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class MockRoute:
+    domain: str
+    method: str
+    path_template: str
+    base_path: str
+    status_code: int
+    schema: dict[str, Any]
+    hit_count: int
+    regex: re.Pattern[str]
+    param_count: int
+    segment_mask: tuple[int, ...]
+    normalized_path: str
+
+
+def validate_bind_host(host: str) -> str:
+    """Only allow binding strictly on 127.0.0.1."""
+    h = (host or "").strip()
+    if h != "127.0.0.1":
+        raise ValueError(
+            f"Tu choi bind host ngoai loopback: '{h}'. Chi cho phep '127.0.0.1'."
+        )
+    return h
+
+
+def is_valid_loopback_host_header(host_header: str | None) -> bool:
+    """Validate Host header against DNS rebinding (loopback only)."""
+    if not host_header or not isinstance(host_header, str):
+        return False
+    m = _HOST_LOOPBACK_RX.fullmatch(host_header.strip())
+    if not m:
+        return False
+    port_str = m.group(1)
+    if port_str is not None:
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            return False
+    return True
+
+
+def is_allowed_loopback_origin(origin: str | None) -> bool:
+    """Allow CORS strictly for http://localhost:* and http://127.0.0.1:*."""
+    if not origin or not isinstance(origin, str):
+        return False
+    try:
+        u = urlsplit(origin.strip())
+        if u.scheme != "http":
+            return False
+        if u.hostname not in ("localhost", "127.0.0.1"):
+            return False
+        if u.path not in ("", "/") or u.query or u.fragment:
+            return False
+        if u.port is not None and not (1 <= u.port <= 65535):
+            return False
+        return True
+    except ValueError:
+        return False
+
+
+def _compile_route_pattern(
+    path_template: str,
+) -> tuple[str, re.Pattern[str], int, tuple[int, ...], str]:
+    base_path = path_template.split("#", 1)[0].strip() or "/"
+    if not base_path.startswith("/"):
+        base_path = "/" + base_path
+    parts = [p for p in base_path.split("/") if p]
+    if not parts:
+        return "/", re.compile(r"^/$"), 0, (), "/"
+
+    rx_parts: list[str] = []
+    mask: list[int] = []
+    norm_parts: list[str] = []
+    param_count = 0
+    for seg in parts:
+        if seg.startswith("{") and seg.endswith("}") and len(seg) > 2:
+            rx_parts.append(r"[^/]+")
+            mask.append(1)
+            norm_parts.append("{}")
+            param_count += 1
+        else:
+            rx_parts.append(re.escape(seg))
+            mask.append(0)
+            norm_parts.append(seg)
+    rx = re.compile(r"^/" + "/".join(rx_parts) + r"/?$")
+    norm_path = "/" + "/".join(norm_parts)
+    return base_path, rx, param_count, tuple(mask), norm_path
+
+
+def _pick_status_code(status_codes_json: str | None) -> int:
+    if not status_codes_json:
+        return 200
+    try:
+        raw = json.loads(status_codes_json)
+    except (json.JSONDecodeError, TypeError):
+        return 200
+    if not isinstance(raw, list):
+        return 200
+    codes: list[int] = []
+    for item in raw:
+        try:
+            codes.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    if 200 in codes:
+        return 200
+    two_xx = sorted(c for c in codes if 200 <= c < 300)
+    return two_xx[0] if two_xx else 200
+
+
+def _compile_response_schema(res_schema_json: str | None) -> dict[str, Any]:
+    fallback: dict[str, Any] = {"type": "object", "properties": {}}
+    if not res_schema_json:
+        return fallback
+    try:
+        raw = json.loads(res_schema_json)
+    except (json.JSONDecodeError, TypeError):
+        return fallback
+    s = deserialize_S(raw)
+    if s is None or s.n == 0:
+        return fallback
+    return to_json_schema(s)
+
+
+def load_mock_routes(
+    db_path: str | Path,
+    *,
+    domain: str | None = None,
+) -> tuple[list[MockRoute], list[str]]:
+    """Open forge.db strictly read-only and load compiled routes + duplicate warnings."""
+    path = Path(db_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Khong tim thay file DB '{path}'. Hay chay 'compile' hoac ket noi Extension truoc."
+        )
+
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoints'"
+        ).fetchone()
+        if not tbl:
+            raise ValueError(
+                f"File DB '{path}' chua co bang 'endpoints'. Hay bien dich traffic truoc khi chay mock."
+            )
+
+        if domain:
+            rows = conn.execute(
+                """
+                SELECT host, method, path_template, res_schema_json, status_codes_json, hit_count
+                FROM endpoints
+                WHERE LOWER(host) = LOWER(?)
+                """,
+                (domain.strip(),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT host, method, path_template, res_schema_json, status_codes_json, hit_count
+                FROM endpoints
+                """
+            ).fetchall()
+    finally:
+        conn.close()
+
+    routes: list[MockRoute] = []
+    for row in rows:
+        base_path, rx, param_count, seg_mask, norm_path = _compile_route_pattern(
+            str(row["path_template"])
+        )
+        routes.append(
+            MockRoute(
+                domain=str(row["host"]).lower(),
+                method=str(row["method"]).upper(),
+                path_template=str(row["path_template"]),
+                base_path=base_path,
+                status_code=_pick_status_code(row["status_codes_json"]),
+                schema=_compile_response_schema(row["res_schema_json"]),
+                hit_count=int(row["hit_count"] or 0),
+                regex=rx,
+                param_count=param_count,
+                segment_mask=seg_mask,
+                normalized_path=norm_path,
+            )
+        )
+
+    if not routes:
+        if domain:
+            raise ValueError(
+                f"Khong co endpoint nao cho domain '{domain}' trong DB '{path}'."
+            )
+        raise ValueError(
+            f"Chua co endpoint nao trong DB '{path}'. Hay chay 'compile' hoac sniff API truoc."
+        )
+
+    # Static routes first, then fewer params, then higher hit_count, then domain A-Z.
+    routes.sort(
+        key=lambda r: (
+            r.param_count,
+            r.segment_mask,
+            -r.hit_count,
+            r.domain,
+            r.path_template,
+        )
+    )
+
+    warnings: list[str] = []
+    if not domain:
+        grouped: dict[tuple[str, str], list[MockRoute]] = defaultdict(list)
+        for r in routes:
+            grouped[(r.method, r.normalized_path)].append(r)
+        for (method, norm_path), group in sorted(grouped.items()):
+            distinct_domains = sorted({r.domain for r in group})
+            if len(distinct_domains) > 1:
+                chosen = group[0]
+                warnings.append(
+                    f'Canh bao trung route "{method} {norm_path}" giua cac domain '
+                    f"{', '.join(distinct_domains)} - tu dong chon \"{chosen.domain}\" "
+                    f"(hit_count cao nhat, sau do thu tu A-Z). Dung --domain <host> de co dinh."
+                )
+
+    return routes, warnings
+
+
+def make_request_rng(seed: int | str, method: str, path_template: str) -> random.Random:
+    """Create an order-independent RNG seeded via SHA-256 (never built-in hash())."""
+    key = f"{seed}|{method.upper()}|{path_template}".encode("utf-8")
+    digest = hashlib.sha256(key).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def _deterministic_uuid(rng: random.Random) -> str:
+    raw = bytearray(rng.getrandbits(128).to_bytes(16, "big"))
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    hx = raw.hex()
+    return f"{hx[0:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"
+
+
+def _leaf_fallback(schema_type: str | None) -> Any:
+    if schema_type == "object":
+        return {}
+    if schema_type == "array":
+        return []
+    if schema_type == "string":
+        return ""
+    if schema_type == "integer":
+        return 0
+    if schema_type == "number":
+        return 0.0
+    if schema_type == "boolean":
+        return False
+    return None
+
+
+def _pick_primary_type(schema: dict[str, Any]) -> str | None:
+    raw_type = schema.get("type")
+    if isinstance(raw_type, str):
+        return raw_type
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if isinstance(t, str) and t != "null"]
+        if non_null:
+            return non_null[0]
+        if "null" in raw_type:
+            return "null"
+    if "properties" in schema or isinstance(schema.get("additionalProperties"), dict):
+        return "object"
+    if "items" in schema:
+        return "array"
+    return None
+
+
+def generate_mock_value(
+    schema: dict[str, Any] | None,
+    rng: random.Random,
+    *,
+    max_depth: int = 8,
+    _depth: int = 0,
+) -> Any:
+    """Deterministically generate mock JSON value from a JSON Schema Draft-7 dict."""
+    if not isinstance(schema, dict) or not schema:
+        return {}
+
+    primary_type = _pick_primary_type(schema)
+    if _depth >= max_depth:
+        return _leaf_fallback(primary_type)
+
+    if "const" in schema:
+        return json.loads(json.dumps(schema["const"]))
+
+    enum_vals = schema.get("enum")
+    if isinstance(enum_vals, list) and enum_vals:
+        non_null_enum = [v for v in enum_vals if v is not None]
+        chosen = rng.choice(non_null_enum if non_null_enum else enum_vals)
+        return json.loads(json.dumps(chosen))
+
+    for combiner in ("anyOf", "oneOf"):
+        variants = schema.get(combiner)
+        if isinstance(variants, list) and variants:
+            valid = [v for v in variants if isinstance(v, dict)]
+            non_null = [v for v in valid if _pick_primary_type(v) != "null"]
+            pool = non_null if non_null else valid
+            if pool:
+                return generate_mock_value(
+                    rng.choice(pool), rng, max_depth=max_depth, _depth=_depth + 1
+                )
+
+    if primary_type == "null":
+        return None
+
+    if primary_type == "boolean":
+        return rng.choice([True, False])
+
+    if primary_type == "integer":
+        lo = schema.get("minimum")
+        hi = schema.get("maximum")
+        lo_i = int(lo) if isinstance(lo, (int, float)) else 1
+        hi_i = int(hi) if isinstance(hi, (int, float)) else max(lo_i, 10000)
+        if hi_i < lo_i:
+            hi_i = lo_i
+        return rng.randint(lo_i, hi_i)
+
+    if primary_type == "number":
+        lo = schema.get("minimum")
+        hi = schema.get("maximum")
+        lo_f = float(lo) if isinstance(lo, (int, float)) else 1.0
+        hi_f = float(hi) if isinstance(hi, (int, float)) else max(lo_f, 1000.0)
+        if hi_f < lo_f:
+            hi_f = lo_f
+        return round(rng.uniform(lo_f, hi_f), 2)
+
+    if primary_type == "string":
+        fmt = str(schema.get("format") or "").lower()
+        if fmt == "date-time":
+            year = rng.randint(2024, 2026)
+            month = rng.randint(1, 12)
+            day = rng.randint(1, 28)
+            hour = rng.randint(0, 23)
+            minute = rng.randint(0, 59)
+            second = rng.randint(0, 59)
+            return f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}Z"
+        if fmt == "date":
+            year = rng.randint(2024, 2026)
+            month = rng.randint(1, 12)
+            day = rng.randint(1, 28)
+            return f"{year:04d}-{month:02d}-{day:02d}"
+        if fmt == "email":
+            return f"user{rng.randint(100, 9999)}@example.com"
+        if fmt == "uuid":
+            return _deterministic_uuid(rng)
+        if fmt in ("uri", "url"):
+            return f"https://example.com/item/{rng.randint(100, 9999)}"
+        return f"mock_{rng.randint(100, 9999)}"
+
+    if primary_type == "array":
+        items_schema = schema.get("items")
+        min_items = schema.get("minItems")
+        max_items = schema.get("maxItems")
+        lo = int(min_items) if isinstance(min_items, int) and min_items >= 0 else 1
+        hi = int(max_items) if isinstance(max_items, int) and max_items >= lo else 3
+        if hi < lo:
+            hi = lo
+        if not isinstance(min_items, int) and not isinstance(max_items, int):
+            lo, hi = 1, 3
+        count = rng.randint(lo, hi)
+        if not isinstance(items_schema, dict):
+            return [f"item_{i + 1}" for i in range(count)]
+        return [
+            generate_mock_value(
+                items_schema, rng, max_depth=max_depth, _depth=_depth + 1
+            )
+            for _ in range(count)
+        ]
+
+    if primary_type == "object":
+        props = schema.get("properties")
+        if isinstance(props, dict) and props:
+            out: dict[str, Any] = {}
+            for key in sorted(props.keys()):
+                prop_schema = props[key]
+                out[key] = generate_mock_value(
+                    prop_schema if isinstance(prop_schema, dict) else {},
+                    rng,
+                    max_depth=max_depth,
+                    _depth=_depth + 1,
+                )
+            return out
+
+        add_props = schema.get("additionalProperties")
+        if isinstance(add_props, dict):
+            prop_names = schema.get("propertyNames")
+            out_map: dict[str, Any] = {}
+            for idx in range(2):
+                if isinstance(prop_names, dict) and prop_names.get("pattern") == "^[0-9]+$":
+                    mk = str(rng.randint(100, 9999))
+                elif isinstance(prop_names, dict) and prop_names.get("format") == "uuid":
+                    mk = _deterministic_uuid(rng)
+                else:
+                    mk = f"key_{idx + 1}"
+                out_map[mk] = generate_mock_value(
+                    add_props, rng, max_depth=max_depth, _depth=_depth + 1
+                )
+            return out_map
+        return {}
+
+    return None
+
+
+def _render_index_html(routes: list[MockRoute], *, seed: int) -> str:
+    """Render a minimal dark-themed HTML catalog of loaded mock routes (XSS-safe)."""
+    grouped: dict[str, list[MockRoute]] = defaultdict(list)
+    for route in routes:
+        grouped[route.domain].append(route)
+
+    sections: list[str] = []
+    for domain in sorted(grouped.keys()):
+        items: list[str] = []
+        for route in grouped[domain]:
+            method_esc = html.escape(route.method)
+            tpl_esc = html.escape(route.path_template)
+            status_esc = html.escape(str(route.status_code))
+            method_cls = "m-get" if route.method == "GET" else "m-other"
+            if route.method == "GET":
+                sample_path = re.sub(r"\{[^/}]+\}", "12345", route.base_path)
+                href_esc = html.escape(sample_path, quote=True)
+                path_html = f'<a href="{href_esc}">{tpl_esc}</a>'
+            else:
+                path_html = f"<span>{tpl_esc}</span>"
+            items.append(
+                f'<li><span class="badge {method_cls}">{method_esc}</span> '
+                f'{path_html} <span class="code">{status_esc}</span></li>'
+            )
+        domain_esc = html.escape(domain)
+        sections.append(
+            f'<section class="card"><h2>{domain_esc}</h2><ul>{"".join(items)}</ul></section>'
+        )
+
+    seed_esc = html.escape(str(seed))
+    count_esc = html.escape(str(len(routes)))
+    body_sections = "".join(sections)
+    return (
+        "<!doctype html>\n"
+        '<html lang="vi">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        "<title>ghost-forge Auto-Mock Server (v0.2.0)</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#0d1117;color:#e6edf3;"
+        "font:14px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}\n"
+        "main{max-width:920px;margin:0 auto}\n"
+        "h1{margin:0 0 8px;font-size:20px;color:#f0f6fc}\n"
+        "h2{margin:0 0 10px;font-size:15px;color:#58a6ff}\n"
+        ".meta{margin:0 0 20px;color:#8b949e}\n"
+        ".meta a{color:#79c0ff;text-decoration:none;margin-right:12px}\n"
+        ".meta a:hover{text-decoration:underline}\n"
+        ".card{background:#161b22;border:1px solid #30363d;border-radius:8px;"
+        "padding:14px 16px;margin-bottom:14px}\n"
+        "ul{list-style:none;margin:0;padding:0}\n"
+        "li{padding:4px 0;border-top:1px solid #21262d;word-break:break-all}\n"
+        "li:first-child{border-top:none}\n"
+        "a{color:#7ee787;text-decoration:none}\n"
+        "a:hover{text-decoration:underline}\n"
+        ".badge{display:inline-block;min-width:54px;text-align:center;padding:1px 6px;"
+        "border-radius:4px;font-size:12px;font-weight:600;margin-right:8px}\n"
+        ".m-get{background:#1f6feb33;color:#79c0ff;border:1px solid #1f6feb66}\n"
+        ".m-other{background:#d2992233;color:#e3b341;border:1px solid #d2992266}\n"
+        ".code{color:#8b949e;font-size:12px;margin-left:6px}\n"
+        "</style>\n</head>\n<body>\n<main>\n"
+        "<h1>ghost-forge Auto-Mock Server (v0.2.0)</h1>\n"
+        f'<p class="meta">{count_esc} routes | seed={seed_esc} | '
+        '<a href="/__mock/routes">/__mock/routes</a>'
+        '<a href="/__mock/health">/__mock/health</a></p>\n'
+        f"{body_sections}\n"
+        "</main>\n</body>\n</html>\n"
+    )
+
+
+class MockHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        routes: list[MockRoute],
+        warnings: list[str],
+        *,
+        seed: int = DEFAULT_MOCK_SEED,
+    ) -> None:
+        self.routes = routes
+        self.warnings = warnings
+        self.seed = seed
+        self.bind_host = server_address[0]
+        super().__init__(server_address, _MockRequestHandler)
+        self.actual_port = int(self.server_address[1])
+
+    def match_route(self, method: str, path: str) -> MockRoute | None:
+        m = method.upper()
+        for route in self.routes:
+            if route.method == m and route.regex.match(path):
+                return route
+        return None
+
+
+class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: MockHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress default noisy stderr logging; keep mock server output clean.
+        return
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any] | list[Any] | Any,
+        *,
+        cors_headers: dict[str, str] | None = None,
+        head_only: bool = False,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if cors_headers:
+            for k, v in cors_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _send_html(
+        self,
+        status: int,
+        html_text: str,
+        *,
+        cors_headers: dict[str, str] | None = None,
+        head_only: bool = False,
+    ) -> None:
+        body = html_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if cors_headers:
+            for k, v in cors_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _cors_headers_for_origin(self, origin: str | None) -> dict[str, str]:
+        if not origin or not is_allowed_loopback_origin(origin):
+            return {}
+        return {
+            "Access-Control-Allow-Origin": origin.strip(),
+            "Vary": "Origin",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
+            "Access-Control-Allow-Headers": "Content-Type, Accept, X-Requested-With",
+        }
+
+    def _check_host(self) -> bool:
+        if not is_valid_loopback_host_header(self.headers.get("Host")):
+            self._send_json(
+                http.HTTPStatus.FORBIDDEN,
+                {
+                    "error": "Forbidden",
+                    "message": 'Host header khong hop le (chi chap nhan loopback "127.0.0.1", "localhost", "[::1]").',
+                },
+            )
+            return False
+        return True
+
+    def _drain_body(self) -> None:
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return
+        if 0 < length <= 1024 * 1024:
+            self.rfile.read(length)
+
+    def _handle_request(self, method: str) -> None:
+        if not self._check_host():
+            return
+
+        origin = self.headers.get("Origin")
+        cors = self._cors_headers_for_origin(origin)
+
+        if method == "OPTIONS":
+            if origin and not cors:
+                self._send_json(
+                    http.HTTPStatus.FORBIDDEN,
+                    {
+                        "error": "Forbidden",
+                        "message": 'Origin khong duoc phep cho CORS (chi chap nhan "http://localhost:*" hoac "http://127.0.0.1:*").',
+                    },
+                )
+                return
+            self.send_response(http.HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            for k, v in cors.items():
+                self.send_header(k, v)
+            self.end_headers()
+            return
+
+        self._drain_body()
+        req_path = urlsplit(self.path).path or "/"
+        head_only = method == "HEAD"
+        effective_method = "GET" if head_only else method
+
+        if effective_method == "GET" and req_path == "/__mock/health":
+            self._send_json(
+                http.HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "routes_loaded": len(self.server.routes),
+                    "seed": self.server.seed,
+                    "host": self.server.bind_host,
+                    "port": self.server.actual_port,
+                },
+                cors_headers=cors,
+                head_only=head_only,
+            )
+            return
+
+        if effective_method == "GET" and req_path == "/__mock/routes":
+            self._send_json(
+                http.HTTPStatus.OK,
+                {
+                    "count": len(self.server.routes),
+                    "routes": [
+                        {
+                            "method": r.method,
+                            "domain": r.domain,
+                            "path_template": r.path_template,
+                            "status_code": r.status_code,
+                        }
+                        for r in self.server.routes
+                    ],
+                },
+                cors_headers=cors,
+                head_only=head_only,
+            )
+            return
+
+        route = self.server.match_route(effective_method, req_path)
+        if route is None:
+            if effective_method == "GET" and req_path == "/":
+                accept = (self.headers.get("Accept") or "").lower()
+                if "text/html" in accept:
+                    page = _render_index_html(self.server.routes, seed=self.server.seed)
+                    self._send_html(
+                        http.HTTPStatus.OK,
+                        page,
+                        cors_headers=cors,
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(
+                    http.HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        "version": "0.2.0",
+                        "routes_url": "/__mock/routes",
+                        "health_url": "/__mock/health",
+                        "count": len(self.server.routes),
+                    },
+                    cors_headers=cors,
+                    head_only=head_only,
+                )
+                return
+            self._send_json(
+                http.HTTPStatus.NOT_FOUND,
+                {
+                    "error": "Not Found",
+                    "method": effective_method,
+                    "path": req_path,
+                },
+                cors_headers=cors,
+                head_only=head_only,
+            )
+            return
+
+        rng = make_request_rng(self.server.seed, route.method, route.path_template)
+        mock_payload = generate_mock_value(route.schema, rng)
+        self._send_json(
+            route.status_code,
+            mock_payload,
+            cors_headers=cors,
+            head_only=head_only,
+        )
+
+    def do_GET(self) -> None:
+        self._handle_request("GET")
+
+    def do_POST(self) -> None:
+        self._handle_request("POST")
+
+    def do_PUT(self) -> None:
+        self._handle_request("PUT")
+
+    def do_PATCH(self) -> None:
+        self._handle_request("PATCH")
+
+    def do_DELETE(self) -> None:
+        self._handle_request("DELETE")
+
+    def do_OPTIONS(self) -> None:
+        self._handle_request("OPTIONS")
+
+    def do_HEAD(self) -> None:
+        self._handle_request("HEAD")
+
+
+def create_mock_server(
+    db_path: str | Path,
+    *,
+    host: str = DEFAULT_MOCK_HOST,
+    port: int = DEFAULT_MOCK_PORT,
+    seed: int = DEFAULT_MOCK_SEED,
+    domain: str | None = None,
+) -> MockHTTPServer:
+    """Create a configured loopback-only MockHTTPServer."""
+    bind_host = validate_bind_host(host)
+    routes, warnings = load_mock_routes(db_path, domain=domain)
+    return MockHTTPServer((bind_host, int(port)), routes, warnings, seed=seed)
+
+
+def run_mock_server(
+    db_path: str | Path,
+    *,
+    host: str = DEFAULT_MOCK_HOST,
+    port: int = DEFAULT_MOCK_PORT,
+    seed: int = DEFAULT_MOCK_SEED,
+    domain: str | None = None,
+) -> int:
+    """Start the offline Auto-Mock HTTP server and block until Ctrl+C."""
+    server = create_mock_server(
+        db_path,
+        host=host,
+        port=port,
+        seed=seed,
+        domain=domain,
+    )
+    if sys.stderr is not None:
+        for warn in server.warnings:
+            print(f"[MockServer] {warn}", file=sys.stderr, flush=True)
+        print(
+            f"[MockServer] Dang lang nghe tai http://{server.bind_host}:{server.actual_port} "
+            f"({len(server.routes)} route, seed={server.seed}, Ctrl+C de dung)",
+            file=sys.stderr,
+            flush=True,
+        )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
