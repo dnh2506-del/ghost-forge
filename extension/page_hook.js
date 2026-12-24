@@ -17,6 +17,21 @@
   const FORBIDDEN = /^(cookie|host|origin|referer|user-agent|content-length|connection|accept-encoding|sec-.*|proxy-.*)$/i;
   const SIGN_Q = /^(x-bogus|a_bogus|mstoken|verifyfp|s_v_web_id|_signature|signature|sign|_sign|sig)$/i;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const STATIC_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|m?js|map|woff2?|ttf|otf|eot|mp4|mp3|webm|avif)$/i;
+  const TRACKER_DOMAINS = [
+    'google-analytics.com',
+    'googletagmanager.com',
+    'doubleclick.net',
+    'facebook.net',
+    'hotjar.com',
+    'clarity.ms',
+    'sentry.io',
+    'datadoghq.com',
+    'mixpanel.com',
+    'amplitude.com',
+    'segment.io',
+    'googlesyndication.com',
+  ];
 
   // ---------------------------------------------------------------- state
   const nativeFetch = window.fetch;
@@ -237,6 +252,20 @@
     return false;
   }
 
+  function isNoiseUrl(u) {
+    if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) return true;
+    const host = (u.hostname || '').toLowerCase().replace(/\.$/, '');
+    for (let i = 0; i < TRACKER_DOMAINS.length; i++) {
+      const d = TRACKER_DOMAINS[i];
+      if (host === d || host.endsWith('.' + d)) return true;
+    }
+    return STATIC_EXT_RE.test(u.pathname || '');
+  }
+
+  function emitDrop(reason) {
+    post({ t: 'dropped', reason });
+  }
+
   // ---------------------------------------------------------------- sniff
   function emit(meta, u, qk, status, resBody) {
     post({
@@ -251,8 +280,9 @@
     });
   }
   function finish(meta, u, qk, status, text) {
-    if (!text || text.length > MAX_RES) return;
-    let body; try { body = JSON.parse(text); } catch (_) { return; }
+    if (!text) { emitDrop('other_dropped'); return; }
+    if (text.length > MAX_RES) { emitDrop('too_large'); return; }
+    let body; try { body = JSON.parse(text); } catch (_) { emitDrop('non_json'); return; }
     emit(meta, u, qk, status, redact(body));
   }
 
@@ -272,12 +302,13 @@
     const status = res.status;
     if (status < 400) trackRequest(qk, u, meta.headers);
     if (status === 401 || status === 403) { if (allow(qk + '|auth', 1, 30000)) emit(meta, u, qk, status, null); return; }
-    if (status < 200 || status >= 300) return;
-    if (!/json/i.test(res.headers.get('content-type') || '')) return;
-    if ((+res.headers.get('content-length') || 0) > MAX_RES) return;
-    if (!allow(qk, 8, 60000)) return;                        // 8 mẫu đầu, sau đó 1 mẫu/phút/endpoint (đủ nuôi drift)
-    let clone; try { clone = res.clone(); } catch (_) { return; }
-    clone.text().then((t) => finish(meta, u, qk, status, t), () => {});
+    if (isNoiseUrl(u)) { emitDrop('ignored_noise'); return; }
+    if (status < 200 || status >= 300) { emitDrop('other_dropped'); return; }
+    if (!/json/i.test(res.headers.get('content-type') || '')) { emitDrop('non_json'); return; }
+    if ((+res.headers.get('content-length') || 0) > MAX_RES) { emitDrop('too_large'); return; }
+    if (!allow(qk, 8, 60000)) { emitDrop('other_dropped'); return; }                        // 8 mẫu đầu, sau đó 1 mẫu/phút/endpoint (đủ nuôi drift)
+    let clone; try { clone = res.clone(); } catch (_) { emitDrop('other_dropped'); return; }
+    clone.text().then((t) => finish(meta, u, qk, status, t), () => { emitDrop('other_dropped'); });
   }
   function hookedFetch(input, init) {
     let meta = null;
@@ -290,18 +321,21 @@
   const xhrMeta = new WeakMap();
   function handleXhr(xhr, meta) {
     const u = safeURL(meta.url); if (!u) return;
-    const status = xhr.status; if (!status) return;
+    const status = xhr.status; if (!status) { emitDrop('other_dropped'); return; }
     const qk = quickKey(meta.method, u, meta.body);
     if (status < 400) trackRequest(qk, u, meta.headers);
     if (status === 401 || status === 403) { if (allow(qk + '|auth', 1, 30000)) emit(meta, u, qk, status, null); return; }
-    if (status < 200 || status >= 300) return;
-    if (!/json/i.test(xhr.getResponseHeader('content-type') || '') || !allow(qk, 8, 60000)) return;
+    if (isNoiseUrl(u)) { emitDrop('ignored_noise'); return; }
+    if (status < 200 || status >= 300) { emitDrop('other_dropped'); return; }
+    if (!/json/i.test(xhr.getResponseHeader('content-type') || '')) { emitDrop('non_json'); return; }
+    if (!allow(qk, 8, 60000)) { emitDrop('other_dropped'); return; }
     let text = null;
     try {
       if (xhr.responseType === '' || xhr.responseType === 'text') text = xhr.responseText;
       else if (xhr.responseType === 'json') text = JSON.stringify(xhr.response);
     } catch (_) {}
     if (text) finish(meta, u, qk, status, text);
+    else emitDrop('other_dropped');
   }
 
   // ---------------------------------------------------------------- replay (same-origin, "tay trong")

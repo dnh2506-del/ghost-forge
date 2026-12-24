@@ -1,4 +1,4 @@
-# ghost-forge `v0.2.0`
+# ghost-forge `v0.2.1`
 
 Deterministic browser API compiler, offline Auto-Mock Server, 1-Click background Bridge shortcut, schema drift guard, OpenTabs plugin exporter, and local live-replay MCP bridge.
 
@@ -9,6 +9,12 @@ Deterministic browser API compiler, offline Auto-Mock Server, 1-Click background
 2. **OpenTabs TypeScript + Zod plugins** (packages for the [OpenTabs](https://opentabs.dev) browser-plugin ecosystem) ready to build and load without writing schemas by hand.
 
 Zero LLM tokens are spent on API discovery, path templating, schema inference, or drift detection. Everything runs locally and deterministically in Python + SQLite.
+
+## What's New in `v0.2.1`
+
+- **2-Tier Extension Safety Guard & Per-Session Override (`extension/safety_guard.js`, `background.js`, `popup.html`, `popup.js`)**: Separates exact/suffix `hard-lock` rules (core AI/Auth/Banking/local/LAN) from label/segment-boundary `heuristic` keywords to eliminate false positives. Popup shows the exact matched rule/reason and adds a per-session unlock checkbox stored strictly in RAM / `chrome.storage.session` (never `chrome.storage.local`).
+- **Per-Tab Capture / Drop Statistics (`extension/page_hook.js`, `content.js`, `background.js`, `popup.html`, `popup.js`)**: Displays live in-memory counters (`Đã bắt: X gói | Đã bỏ: Y gói`) with breakdown by drop reason (`non-JSON`, `cross-site`, `nhiễu/tracker`, `quá lớn`, `bridge offline`, `khác`). Auto-resets on reload, navigation, tab close, or sniff disarm.
+- **WAL-Aware Mock Server Hot-Reload (`mock_server.py`)**: Tracks `(mtime_ns, size)` for both `forge.db` and `forge.db-wal`, atomically reloading read-only (`?mode=ro`) routes under a `threading.Lock` without restarting. Keeps serving previous routes if SQLite reports a transient lock/read error.
 
 ## Architecture
 
@@ -146,7 +152,7 @@ python cli.py stop [--port 8765]
 - `ws_bridge.py`: Loopback WebSocket bridge (`AUTH`, `PING`/`PONG`, `CAPTURED_API`, `REPLAY_FETCH`, `REPLAY_RESULT`), Win32 64-bit singleton lock, Named Event `stop`, rotating redacted `bridge.log`, `pythonw` safety, and idle auto-exit.
 - `mock_server.py`: 100% stdlib offline Auto-Mock HTTP server (`mode=ro` SQLite reader + deterministic Draft-7 mock generator).
 - `shortcut_win.py`: 100% stdlib Windows `.lnk` shortcut manager (`pythonw.exe`, COM `SpecialFolders`).
-- `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server (`v0.2.0`).
+- `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server (`v0.2.1`).
 - `opentabs_exporter.py`: OpenTabs TypeScript + Zod plugin generator.
 - `cli.py`: Unified CLI (`compile`, `export`, `serve`, `mock`, `stop`, `install-shortcut`, `uninstall-shortcut`, `shortcut-status`, `token`, `reset-schema`, `--version`).
 - `tests/`: Offline `unittest` / `pytest`-compatible test suite (`test_mock_server.py`, `test_bridge_lifecycle.py`, `test_shortcut_win.py`).

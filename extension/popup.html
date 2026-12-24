@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <style>
   body { font: 13px system-ui, sans-serif; width: 340px; margin: 12px; color: #1f1f1f; }
+  [hidden] { display: none !important; }
   h1 { font-size: 14px; margin: 0 0 8px; }
   .row { margin: 8px 0; }
   input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 5px; }
@@ -15,6 +16,9 @@
   .guard { font-size: 12px; margin-top: 6px; padding: 6px 8px; border-radius: 6px; line-height: 1.35; }
   .guard-danger { color: #b3261e; background: #fce8e6; border: 1px solid #f28b82; }
   .guard-warn { color: #7a5200; background: #fef7e0; border: 1px solid #f9ab00; }
+  .unlock-row { display: block; font-size: 12px; margin-top: 6px; line-height: 1.35; cursor: pointer; }
+  .unlock-hard { color: #b3261e; font-weight: 600; }
+  .stats { margin-top: 6px; padding: 6px 8px; background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 6px; font-size: 12px; line-height: 1.4; }
   #msg { color: #b3261e; min-height: 1em; }
   ul { padding-left: 16px; margin: 4px 0; }
 </style>
@@ -28,8 +32,16 @@
     <div id="ttl" class="ttl" hidden></div>
     <div><button id="toggle" disabled>Bật sniff cho site này</button></div>
     <div id="guard" class="guard" hidden></div>
+    <label id="unlockRow" class="unlock-row" hidden>
+      <input type="checkbox" id="unlockSession">
+      <span id="unlockLabel"></span>
+    </label>
     <label class="muted"><input type="checkbox" id="unsafe" disabled>
       Cho phép replay POST/PUT/DELETE (nguy hiểm)</label>
+    <div id="stats" class="stats" hidden>
+      <div id="statsSummary"></div>
+      <div id="statsReasons" class="muted" hidden></div>
+    </div>
   </div>
 
   <div class="row"><div class="muted">Endpoint đang drift</div><ul id="drift"></ul></div>

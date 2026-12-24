@@ -53,7 +53,50 @@
     'vietinbank.vn',
   ]);
 
-  const HARD_BLOCK_REGEX = /(?:bank|pay\.|wallet|checkout|auth\.)/i;
+  const HARD_BLOCK_REGEX = /(?:^|[._-])(bank|banking|ebank|ibanking|pay|payment|payments|checkout|wallet|auth|oauth|sso|login|signin|mail|webmail|admin)(?:$|[._-])/i;
+  const HEURISTIC_HOST_KEYWORDS = Object.freeze([
+    'bank',
+    'banking',
+    'ebank',
+    'ibanking',
+    'pay',
+    'payment',
+    'payments',
+    'checkout',
+    'wallet',
+    'auth',
+    'oauth',
+    'sso',
+    'login',
+    'signin',
+    'mail',
+    'webmail',
+    'admin',
+  ]);
+  const HEURISTIC_PATH_SEGMENTS = Object.freeze([
+    'bank',
+    'banking',
+    'ebank',
+    'ibanking',
+    'pay',
+    'payment',
+    'payments',
+    'checkout',
+    'wallet',
+    'auth',
+    'oauth',
+    'oauth2',
+    'sso',
+    'login',
+    'signin',
+    'sign-in',
+    'log-in',
+    'mail',
+    'webmail',
+    'admin',
+  ]);
+  const HEURISTIC_HOST_SET = new Set(HEURISTIC_HOST_KEYWORDS);
+  const HEURISTIC_PATH_SET = new Set(HEURISTIC_PATH_SEGMENTS);
   const PRIVATE_LAN_IP_REGEX = /^(?:127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|10(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|169\.254(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){2}|0\.0\.0\.0|::1|f[cd][0-9a-f]{2}:.*|fe80:.*)$/i;
 
   const CAUTION_DOMAINS = Object.freeze([
@@ -84,27 +127,57 @@
 
   const IPV4_REGEX = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
-  function extractHost(originOrUrl) {
-    if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) return '';
+  function parseUrlParts(originOrUrl) {
+    if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) {
+      return { host: '', origin: '', pathname: '' };
+    }
     const raw = originOrUrl.trim();
     try {
       const urlStr = raw.includes('://')
         ? raw
         : (!raw.startsWith('[') && raw.indexOf(':') !== raw.lastIndexOf(':') ? 'https://[' + raw + ']' : 'https://' + raw);
       const u = new URL(urlStr);
-      return u.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+      const host = u.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+      const origin = u.origin && u.origin !== 'null' ? u.origin : '';
+      return { host, origin, pathname: u.pathname || '' };
     } catch (_) {
-      return '';
+      return { host: '', origin: '', pathname: '' };
     }
   }
 
-  function matchesDomainList(host, list) {
-    if (!host) return false;
+  function extractHost(originOrUrl) {
+    return parseUrlParts(originOrUrl).host;
+  }
+
+  function findMatchingDomain(host, list) {
+    if (!host) return null;
     for (let i = 0; i < list.length; i++) {
       const d = list[i];
-      if (host === d || host.endsWith('.' + d)) return true;
+      if (host === d || host.endsWith('.' + d)) return d;
     }
-    return false;
+    return null;
+  }
+
+  function matchesDomainList(host, list) {
+    return findMatchingDomain(host, list) !== null;
+  }
+
+  function findHeuristicHostKeyword(host) {
+    if (!host) return null;
+    const tokens = host.toLowerCase().split(/[._-]+/).filter(Boolean);
+    for (let i = 0; i < tokens.length; i++) {
+      if (HEURISTIC_HOST_SET.has(tokens[i])) return tokens[i];
+    }
+    return null;
+  }
+
+  function findHeuristicPathSegment(pathname) {
+    if (!pathname) return null;
+    const segments = pathname.toLowerCase().split('/').filter(Boolean);
+    for (let i = 0; i < segments.length; i++) {
+      if (HEURISTIC_PATH_SET.has(segments[i])) return segments[i];
+    }
+    return null;
   }
 
   function isLocalHostname(host) {
@@ -115,10 +188,77 @@
     return PRIVATE_LAN_IP_REGEX.test(host);
   }
 
+  function evaluateSafety(originOrUrl) {
+    const parts = parseUrlParts(originOrUrl);
+    const host = parts.host;
+    if (!host) {
+      return { blocked: false, severity: 'none', reason: '', matchedRule: null };
+    }
+    const hardDomain = findMatchingDomain(host, HARD_BLOCKLIST);
+    if (hardDomain) {
+      return {
+        blocked: true,
+        severity: 'hard',
+        reason: 'hard-lock: ' + hardDomain,
+        matchedRule: hardDomain,
+      };
+    }
+    if (isLocalHostname(host)) {
+      return {
+        blocked: true,
+        severity: 'hard',
+        reason: 'hard-lock: local host (' + host + ')',
+        matchedRule: 'local:' + host,
+      };
+    }
+    if (isPrivateLanIp(host)) {
+      return {
+        blocked: true,
+        severity: 'hard',
+        reason: 'hard-lock: private LAN IP (' + host + ')',
+        matchedRule: 'private-ip:' + host,
+      };
+    }
+    const hostKw = findHeuristicHostKeyword(host);
+    if (hostKw) {
+      return {
+        blocked: true,
+        severity: 'heuristic',
+        reason: 'heuristic: host khớp "' + hostKw + '"',
+        matchedRule: 'host:' + hostKw,
+      };
+    }
+    const pathSeg = findHeuristicPathSegment(parts.pathname);
+    if (pathSeg) {
+      return {
+        blocked: true,
+        severity: 'heuristic',
+        reason: 'heuristic: path khớp "/' + pathSeg + '"',
+        matchedRule: 'path:/' + pathSeg,
+      };
+    }
+    return { blocked: false, severity: 'none', reason: '', matchedRule: null };
+  }
+
   function isHardBlocked(originOrUrl) {
-    const host = extractHost(originOrUrl);
-    if (!host) return false;
-    return matchesDomainList(host, HARD_BLOCKLIST) || HARD_BLOCK_REGEX.test(host) || isLocalHostname(host) || isPrivateLanIp(host);
+    return evaluateSafety(originOrUrl).blocked;
+  }
+
+  function isHardLocked(originOrUrl) {
+    return evaluateSafety(originOrUrl).severity === 'hard';
+  }
+
+  function isBlockedForSession(originOrUrl, unlockedOrigins) {
+    const ev = evaluateSafety(originOrUrl);
+    if (!ev.blocked) return false;
+    if (unlockedOrigins) {
+      const origin = parseUrlParts(originOrUrl).origin;
+      if (origin) {
+        if (unlockedOrigins instanceof Set && unlockedOrigins.has(origin)) return false;
+        if (Array.isArray(unlockedOrigins) && unlockedOrigins.indexOf(origin) !== -1) return false;
+      }
+    }
+    return true;
   }
 
   function isCautionSite(originOrUrl) {
@@ -159,8 +299,8 @@
     return lastTwo;
   }
 
-  function isSameRegistrableSite(originA, originB) {
-    if (isHardBlocked(originA) || isHardBlocked(originB)) return false;
+  function isSameRegistrableSite(originA, originB, unlockedOrigins) {
+    if (isBlockedForSession(originA, unlockedOrigins) || isBlockedForSession(originB, unlockedOrigins)) return false;
     const siteA = registrableSite(originA);
     const siteB = registrableSite(originB);
     return !!(siteA && siteB && siteA === siteB);
@@ -170,13 +310,18 @@
   root.GhostSafety = Object.freeze({
     HARD_BLOCKLIST,
     HARD_BLOCK_REGEX,
+    HEURISTIC_HOST_KEYWORDS,
+    HEURISTIC_PATH_SEGMENTS,
     CAUTION_DOMAINS,
     SNIFF_TTL_MS,
     TTL_ALARM_PREFIX,
     extractHost,
     isLocalHostname,
     isPrivateLanIp,
+    evaluateSafety,
     isHardBlocked,
+    isHardLocked,
+    isBlockedForSession,
     isCautionSite,
     registrableSite,
     isSameRegistrableSite,

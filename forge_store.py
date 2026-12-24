@@ -742,3 +742,49 @@ class ForgeStore:
                 (fresh_dm, now, endpoint_id),
             )
             return cur.rowcount > 0
+
+    def prune_domain(self, domain: str) -> dict[str, int]:
+        """Delete all endpoints (and linked drift_events) matching exact domain or subdomain."""
+        target = (domain or "").strip().lower().rstrip(".")
+        if not target:
+            raise ValueError("Domain khong hop le.")
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, host FROM endpoints").fetchall()
+            ids = [
+                str(r["id"])
+                for r in rows
+                if (h := str(r["host"]).strip().lower().rstrip(".")) == target
+                or h.endswith("." + target)
+            ]
+            if not ids:
+                return {"endpoints_deleted": 0, "drift_events_deleted": 0}
+            drift_deleted = 0
+            ep_deleted = 0
+            chunk_size = 500
+            for i in range(0, len(ids), chunk_size):
+                chunk = ids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cur_drift = conn.execute(
+                    f"DELETE FROM drift_events WHERE endpoint_id IN ({placeholders})",
+                    chunk,
+                )
+                drift_deleted += max(0, int(cur_drift.rowcount))
+                cur_ep = conn.execute(
+                    f"DELETE FROM endpoints WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                ep_deleted += max(0, int(cur_ep.rowcount))
+            return {
+                "endpoints_deleted": ep_deleted,
+                "drift_events_deleted": drift_deleted,
+            }
+
+    def prune_all(self) -> dict[str, int]:
+        """Delete all endpoints and drift_events while preserving meta (pairing token)."""
+        with self._connect() as conn:
+            cur_drift = conn.execute("DELETE FROM drift_events")
+            cur_ep = conn.execute("DELETE FROM endpoints")
+            return {
+                "endpoints_deleted": max(0, int(cur_ep.rowcount)),
+                "drift_events_deleted": max(0, int(cur_drift.rowcount)),
+            }

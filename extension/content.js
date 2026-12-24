@@ -30,6 +30,10 @@
       if (send) { pending.delete(m.req_id); send(m); }
       return;
     }
+    if (m.t === 'dropped' && typeof m.reason === 'string') {
+      try { const p = chrome.runtime.sendMessage({ __gs: 'dropped', reason: m.reason }); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+      return;
+    }
     if (m.t === 'captured') {
       try { const p = chrome.runtime.sendMessage({ __gs: 'captured', msg: m }); if (p && p.catch) p.catch(() => {}); } catch (_) {}
     }

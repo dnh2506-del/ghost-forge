@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import random
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from forge_store import ForgeStore
+import mock_server
 from mock_server import (
+    _db_signature,
     create_mock_server,
     generate_mock_value,
     is_allowed_loopback_origin,
@@ -390,7 +396,7 @@ class MockServerTests(unittest.TestCase):
         self.assertEqual(st_html, 200)
         self.assertIn("text/html", hdr_html.get("content-type", ""))
         text = body_html.decode("utf-8")
-        self.assertIn("ghost-forge Auto-Mock Server (v0.2.0)", text)
+        self.assertIn("ghost-forge Auto-Mock Server (v0.2.1)", text)
         self.assertIn("seed=55", text)
         self.assertIn('href="/__mock/routes"', text)
         self.assertIn('href="/__mock/health"', text)
@@ -408,6 +414,7 @@ class MockServerTests(unittest.TestCase):
             self.assertIn("application/json", hdr_j.get("content-type", ""))
             data = json.loads(body_j.decode("utf-8"))
             self.assertEqual(data["status"], "ok")
+            self.assertEqual(data["version"], "0.2.1")
             self.assertEqual(data["routes_url"], "/__mock/routes")
             self.assertEqual(data["health_url"], "/__mock/health")
             self.assertEqual(data["count"], 5)
@@ -451,6 +458,309 @@ class MockServerTests(unittest.TestCase):
         data = json.loads(body.decode("utf-8"))
         self.assertIn("home", data)
         self.assertIn("version", data)
+
+    def test_db_signature_missing_files_safe(self) -> None:
+        missing = self.tmp_dir / "nonexistent_for_sig.db"
+        self.assertEqual(_db_signature(missing), ((0, 0), (0, 0)))
+
+    def test_hot_reload_wal_mode_detects_new_route_without_restart(self) -> None:
+        wal_db = self.tmp_dir / "wal_hot_reload.db"
+        wal_conn = sqlite3.connect(str(wal_db))
+        reader_conn = None
+        try:
+            mode = wal_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+            wal_conn.execute("PRAGMA wal_autocheckpoint=0")
+
+            store = ForgeStore(wal_db)
+            s_items = S()
+            s_items.add({"items": ["a", "b"]})
+            store.upsert_endpoint(
+                host="api.wal.example",
+                method="GET",
+                path_template="/api/v1/items",
+                res_schema=s_items,
+                status_codes=[200],
+                hits=2,
+            )
+
+            # Hold a read transaction open so subsequent writes stay in the -wal file.
+            reader_conn = sqlite3.connect(f"{wal_db.resolve().as_uri()}?mode=ro", uri=True)
+            reader_conn.execute("BEGIN")
+            reader_conn.execute("SELECT COUNT(*) FROM endpoints").fetchone()
+
+            server = create_mock_server(wal_db, host="127.0.0.1", port=0, seed=42)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            p = server.actual_port
+
+            st_r1, _, body_r1 = self._request(p, "GET", "/__mock/routes")
+            self.assertEqual(st_r1, 200)
+            self.assertEqual(json.loads(body_r1.decode("utf-8"))["count"], 1)
+
+            st_404, _, _ = self._request(p, "GET", "/api/v1/orders")
+            self.assertEqual(st_404, 404)
+
+            # Unchanged DB signature must not reopen SQLite.
+            with mock.patch.object(
+                mock_server,
+                "load_mock_routes",
+                side_effect=AssertionError("should not reload when signature is unchanged"),
+            ):
+                st_h, _, body_h = self._request(p, "GET", "/__mock/health")
+                self.assertEqual(st_h, 200)
+                self.assertEqual(json.loads(body_h.decode("utf-8"))["routes_loaded"], 1)
+
+            # Insert 2nd route while reader_conn keeps the write inside wal_hot_reload.db-wal.
+            s_orders = S()
+            s_orders.add({"order_id": 100, "status": "ok"})
+            store.upsert_endpoint(
+                host="api.wal.example",
+                method="GET",
+                path_template="/api/v1/orders",
+                res_schema=s_orders,
+                status_codes=[200],
+                hits=3,
+            )
+            wal_path = Path(f"{wal_db}-wal")
+            self.assertTrue(wal_path.exists())
+            self.assertGreater(wal_path.stat().st_size, 0)
+
+            # Without restarting server, new route is picked up from WAL.
+            st_r2, _, body_r2 = self._request(p, "GET", "/__mock/routes")
+            self.assertEqual(st_r2, 200)
+            self.assertEqual(json.loads(body_r2.decode("utf-8"))["count"], 2)
+
+            st_ord, hdr_ord, body_ord = self._request(p, "GET", "/api/v1/orders")
+            self.assertEqual(st_ord, 200)
+            self.assertIn("application/json", hdr_ord.get("content-type", ""))
+            ord_data = json.loads(body_ord.decode("utf-8"))
+            self.assertIn("order_id", ord_data)
+            self.assertIn("status", ord_data)
+
+            st_h2, _, body_h2 = self._request(p, "GET", "/__mock/health")
+            self.assertEqual(st_h2, 200)
+            self.assertEqual(json.loads(body_h2.decode("utf-8"))["routes_loaded"], 2)
+        finally:
+            if reader_conn is not None:
+                reader_conn.rollback()
+                reader_conn.close()
+            wal_conn.close()
+
+    def test_hot_reload_failure_keeps_previous_routes_without_crashing(self) -> None:
+        server = self._start_server(seed=42)
+        p = server.actual_port
+
+        st_before, _, body_before = self._request(p, "GET", "/__mock/routes")
+        self.assertEqual(st_before, 200)
+        self.assertEqual(json.loads(body_before.decode("utf-8"))["count"], 4)
+
+        stderr_buf = io.StringIO()
+        server._db_sig = ((0, 0), (0, 0))
+        with contextlib.redirect_stderr(stderr_buf), mock.patch.object(
+            mock_server,
+            "load_mock_routes",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            st_feat, _, body_feat = self._request(p, "GET", "/api/v2/products/featured")
+            self.assertEqual(st_feat, 200)
+            self.assertIn("featured", json.loads(body_feat.decode("utf-8")))
+
+            st_routes, _, body_routes = self._request(p, "GET", "/__mock/routes")
+            self.assertEqual(st_routes, 200)
+            self.assertEqual(json.loads(body_routes.decode("utf-8"))["count"], 4)
+
+        self.assertIn("hot-reload that bai", stderr_buf.getvalue())
+
+        # Once transient error clears, reload recovers cleanly.
+        st_after, _, body_after = self._request(p, "GET", "/__mock/routes")
+        self.assertEqual(st_after, 200)
+        self.assertEqual(json.loads(body_after.decode("utf-8"))["count"], 4)
+
+    def test_root_html_grouping_sorting_and_domain_filter(self) -> None:
+        grp_db = self.tmp_dir / "grouping_forge.db"
+        store = ForgeStore(grp_db)
+        s_ok = S()
+        s_ok.add({"ok": True})
+
+        entries = [
+            ("price-streaming-api.vndirect.com.vn", "GET", "/v4/prices"),
+            ("api-finfo.vndirect.com.vn", "POST", "/v4/stocks"),
+            ("api-finfo.vndirect.com.vn", "GET", "/v4/alpha"),
+            ("api-finfo.vndirect.com.vn", "POST", "/v4/alpha"),
+            ("api-finfo.vndirect.com.vn", "GET", "/v4/beta"),
+            ("static.chotot.com", "GET", "/assets/info"),
+            ("gateway.chotot.com", "GET", "/v1/public/ad"),
+        ]
+        for host, method, path in entries:
+            store.upsert_endpoint(
+                host=host,
+                method=method,
+                path_template=path,
+                res_schema=s_ok,
+                status_codes=[200],
+                hits=1,
+            )
+
+        server = create_mock_server(grp_db, host="127.0.0.1", port=0, seed=11)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        p = server.actual_port
+
+        st_all, hdr_all, body_all = self._request(
+            p,
+            "GET",
+            "/",
+            headers={"Accept": "text/html"},
+        )
+        self.assertEqual(st_all, 200)
+        self.assertIn("text/html", hdr_all.get("content-type", ""))
+        page = body_all.decode("utf-8")
+        self.assertNotIn("<script", page.lower())
+
+        # Quick-filter pills rendered purely in HTML
+        self.assertIn('href="/"', page)
+        self.assertIn("All (7)", page)
+        self.assertIn('href="/?domain=chotot.com"', page)
+        self.assertIn("chotot.com (2)", page)
+        self.assertIn('href="/?domain=vndirect.com.vn"', page)
+        self.assertIn("vndirect.com.vn (5)", page)
+
+        # Hosts grouped by (site_key, host)
+        headings = re.findall(r"<h2>([^<]+)</h2>", page)
+        self.assertEqual(
+            headings,
+            [
+                "gateway.chotot.com",
+                "static.chotot.com",
+                "api-finfo.vndirect.com.vn",
+                "price-streaming-api.vndirect.com.vn",
+            ],
+        )
+
+        # Inside api-finfo.vndirect.com.vn, routes sorted by (path_template, method)
+        m_sec = re.search(
+            r"<section class=\"card\"><h2>api-finfo\.vndirect\.com\.vn</h2><ul>(.*?)</ul></section>",
+            page,
+            re.S,
+        )
+        self.assertIsNotNone(m_sec)
+        sec_html = m_sec.group(1)
+        route_pairs = re.findall(
+            r'<span class="badge [^"]+">([^<]+)</span>\s*(?:<a [^>]+>|<span>)([^<]+)(?:</a>|</span>)',
+            sec_html,
+        )
+        self.assertEqual(
+            route_pairs,
+            [
+                ("GET", "/v4/alpha"),
+                ("POST", "/v4/alpha"),
+                ("GET", "/v4/beta"),
+                ("POST", "/v4/stocks"),
+            ],
+        )
+
+        # Filter by ?domain=vndirect.com.vn shows only matching hosts & highlights active pill
+        st_f, _, body_f = self._request(
+            p,
+            "GET",
+            "/?domain=vndirect.com.vn",
+            headers={"Accept": "text/html"},
+        )
+        self.assertEqual(st_f, 200)
+        page_f = body_f.decode("utf-8")
+        headings_f = re.findall(r"<h2>([^<]+)</h2>", page_f)
+        self.assertEqual(
+            headings_f,
+            [
+                "api-finfo.vndirect.com.vn",
+                "price-streaming-api.vndirect.com.vn",
+            ],
+        )
+        self.assertIn('class="pill active" href="/?domain=vndirect.com.vn"', page_f)
+        self.assertIn("5 routes", page_f)
+
+        # XSS payload in ?domain= is strictly escaped
+        st_x, _, body_x = self._request(
+            p,
+            "GET",
+            "/?domain=%3Cscript%3Ealert(1)%3C/script%3E",
+            headers={"Accept": "text/html"},
+        )
+        self.assertEqual(st_x, 200)
+        page_x = body_x.decode("utf-8")
+        self.assertNotIn("<script>alert(1)</script>", page_x)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page_x)
+
+    def test_load_mock_routes_domain_matches_subdomains_not_lookalikes(self) -> None:
+        dom_db = self.tmp_dir / "domain_suffix_forge.db"
+        store = ForgeStore(dom_db)
+        s_ok = S()
+        s_ok.add({"ok": True})
+
+        for host, path in (
+            ("vndirect.com.vn", "/v4/root"),
+            ("api-finfo.vndirect.com.vn", "/v4/stocks"),
+            ("price-streaming-api.vndirect.com.vn", "/v4/prices"),
+            ("notvndirect.com.vn", "/v4/fake"),
+            ("gateway.chotot.com", "/v1/public/ad"),
+        ):
+            store.upsert_endpoint(
+                host=host,
+                method="GET",
+                path_template=path,
+                res_schema=s_ok,
+                status_codes=[200],
+                hits=1,
+            )
+
+        routes, warnings = load_mock_routes(dom_db, domain="vndirect.com.vn")
+        self.assertEqual(warnings, [])
+        self.assertEqual(
+            sorted(r.domain for r in routes),
+            [
+                "api-finfo.vndirect.com.vn",
+                "price-streaming-api.vndirect.com.vn",
+                "vndirect.com.vn",
+            ],
+        )
+
+        # Duplicate path across two matching subdomains still warns
+        store.upsert_endpoint(
+            host="price-streaming-api.vndirect.com.vn",
+            method="GET",
+            path_template="/v4/stocks",
+            res_schema=s_ok,
+            status_codes=[200],
+            hits=2,
+        )
+        routes_dup, warnings_dup = load_mock_routes(dom_db, domain="vndirect.com.vn")
+        self.assertEqual(len(routes_dup), 4)
+        self.assertEqual(len(warnings_dup), 1)
+        self.assertIn("api-finfo.vndirect.com.vn", warnings_dup[0])
+        self.assertIn("price-streaming-api.vndirect.com.vn", warnings_dup[0])
+
+        server = create_mock_server(dom_db, host="127.0.0.1", port=0, seed=7, domain="vndirect.com.vn")
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        p = server.actual_port
+
+        st_root, _, _ = self._request(p, "GET", "/v4/root")
+        st_finfo, _, _ = self._request(p, "GET", "/v4/stocks")
+        st_price, _, _ = self._request(p, "GET", "/v4/prices")
+        st_fake, _, _ = self._request(p, "GET", "/v4/fake")
+        st_other, _, _ = self._request(p, "GET", "/v1/public/ad")
+        self.assertEqual(st_root, 200)
+        self.assertEqual(st_finfo, 200)
+        self.assertEqual(st_price, 200)
+        self.assertEqual(st_fake, 404)
+        self.assertEqual(st_other, 404)
 
 
 if __name__ == "__main__":

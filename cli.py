@@ -11,6 +11,7 @@ Commands:
   python cli.py shortcut-status
   python cli.py token [--db forge.db]
   python cli.py reset-schema <endpoint_id> [--db forge.db]
+  python cli.py prune (--domain <domain> | --all --yes) [--db forge.db]
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ from ws_bridge import (
     signal_bridge_stop,
 )
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
@@ -219,6 +220,45 @@ def cmd_reset_schema(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prune(args: argparse.Namespace) -> int:
+    if args.domain and args.all:
+        print("Loi: Khong the dung dong thoi --domain va --all.", file=sys.stderr)
+        return 1
+    if not args.domain and not args.all:
+        print("Loi: Thieu tham so. Hay chi dinh --domain <domain> hoac --all --yes.", file=sys.stderr)
+        return 1
+    if args.all and not args.yes:
+        print(
+            "Tu choi xoa toan bo DB khi thieu co --yes. "
+            "Hay chay lai voi: python cli.py prune --all --yes",
+            file=sys.stderr,
+        )
+        return 1
+    if not Path(args.db).is_file():
+        print(f"Loi: Khong tim thay file DB '{args.db}'.", file=sys.stderr)
+        return 1
+
+    store = ForgeStore(args.db)
+    if args.domain:
+        try:
+            res = store.prune_domain(args.domain)
+        except ValueError as exc:
+            print(f"Loi: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Da xoa {res['endpoints_deleted']} endpoint "
+            f"(va {res['drift_events_deleted']} drift_events) cho domain '{args.domain}'."
+        )
+        return 0
+
+    res = store.prune_all()
+    print(
+        f"Da xoa sach toan bo {res['endpoints_deleted']} endpoint "
+        f"(va {res['drift_events_deleted']} drift_events) trong '{args.db}'."
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ghost-forge",
@@ -374,6 +414,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rst.add_argument("endpoint_id", help="Target endpoint_id to reset.")
     p_rst.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path (default: forge.db).")
     p_rst.set_defaults(func=cmd_reset_schema)
+
+    # 6) prune
+    p_prn = sub.add_parser(
+        "prune",
+        help="Delete endpoints (and linked drift_events) by domain/subdomain or wipe all with --all --yes.",
+    )
+    p_prn.add_argument("--domain", default=None, help="Target domain (deletes exact host and *.<domain>).")
+    p_prn.add_argument("--all", action="store_true", help="Delete all endpoints (requires --yes).")
+    p_prn.add_argument("--yes", action="store_true", help="Confirm deleting all endpoints with --all.")
+    p_prn.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path (default: forge.db).")
+    p_prn.set_defaults(func=cmd_prune)
 
     return parser
 

@@ -1,22 +1,70 @@
 'use strict';
-const { SNIFF_TTL_MS, isHardBlocked, isCautionSite, ttlAlarmName, isExpired, remainingMinutes } = GhostSafety;
+const { SNIFF_TTL_MS, evaluateSafety, isCautionSite, ttlAlarmName, isExpired, remainingMinutes } = GhostSafety;
 const $ = (id) => document.getElementById(id);
 const DEFAULTS = { token: '', wsUrl: 'ws://127.0.0.1:8765', origins: {} };
 const LABEL = { connected: 'đã kết nối', connecting: 'đang kết nối…', disconnected: 'mất kết nối', no_token: 'chưa có token', bad_token: 'sai token', bad_url: 'URL không hợp lệ' };
+const DROP_REASON_LABELS = [
+  ['non_json', 'non-JSON'],
+  ['cross_site', 'cross-site'],
+  ['ignored_noise', 'nhiễu/tracker'],
+  ['too_large', 'quá lớn'],
+  ['bridge_offline', 'bridge offline'],
+  ['other_dropped', 'khác'],
+];
+const EMPTY_STATS = { captured: 0, cross_site: 0, non_json: 0, ignored_noise: 0, too_large: 0, bridge_offline: 0, other_dropped: 0 };
 const patternOf = (origin) => { const u = new URL(origin); return u.protocol + '//' + u.hostname + '/*'; };
 const isLoopbackWs = (s) => { try { const u = new URL(s); return u.protocol === 'ws:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'); } catch (_) { return false; } };
 const say = (t) => { $('msg').textContent = t || ''; };
 
-const state = { tab: null, origin: null, cfg: DEFAULTS, editingCfg: false };
+const state = {
+  tab: null,
+  tabUrl: null,
+  origin: null,
+  cfg: DEFAULTS,
+  editingCfg: false,
+  safety: { blocked: false, severity: 'none', reason: '', matchedRule: null },
+  sessionUnlocked: false,
+  stats: EMPTY_STATS,
+};
 const hasSavedCfg = (cfg) => !!(cfg && typeof cfg.wsUrl === 'string' && cfg.wsUrl.trim() && typeof cfg.token === 'string' && cfg.token.trim());
 
 async function load() {
   const [t] = await chrome.tabs.query({ active: true, currentWindow: true });
   state.tab = t || null;
+  state.tabUrl = null;
   state.origin = null;
-  try { const u = new URL(t.url); if (u.protocol === 'http:' || u.protocol === 'https:') state.origin = u.origin; } catch (_) {}
+  try {
+    const u = new URL(t.url);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      state.origin = u.origin;
+      state.tabUrl = u.href;
+    }
+  } catch (_) {}
   state.cfg = await chrome.storage.local.get(DEFAULTS);
   const sess = await chrome.storage.session.get(['status', 'acks']);
+
+  const safety = state.tabUrl
+    ? evaluateSafety(state.tabUrl)
+    : { blocked: false, severity: 'none', reason: '', matchedRule: null };
+  state.safety = safety;
+
+  let sessionUnlocked = false;
+  if (state.origin) {
+    try {
+      const r = await chrome.runtime.sendMessage({ __gs: 'get_session_unlock', origin: state.origin });
+      sessionUnlocked = !!(r && r.unlocked);
+    } catch (_) {}
+  }
+  state.sessionUnlocked = sessionUnlocked;
+
+  let stats = EMPTY_STATS;
+  if (state.origin && state.tab && state.tab.id != null) {
+    try {
+      const sr = await chrome.runtime.sendMessage({ __gs: 'get_tab_stats', tabId: state.tab.id });
+      if (sr && sr.stats) stats = sr.stats;
+    } catch (_) {}
+  }
+  state.stats = stats;
 
   const cfgLocked = hasSavedCfg(state.cfg) && !state.editingCfg;
   if (!state.editingCfg) {
@@ -30,12 +78,12 @@ async function load() {
   $('status').textContent = LABEL[st] || st;
 
   $('origin').textContent = state.origin || 'Trang này không hỗ trợ';
-  const blocked = !!(state.origin && isHardBlocked(state.origin));
-  const caution = !!(state.origin && !blocked && isCautionSite(state.origin));
+  const effectiveBlocked = !!(safety.blocked && !sessionUnlocked);
+  const caution = !!(state.origin && !safety.blocked && isCautionSite(state.origin));
   const site = state.origin ? state.cfg.origins[state.origin] : null;
-  const on = !!(!blocked && site && !isExpired(site));
+  const on = !!(!effectiveBlocked && site && !isExpired(site));
 
-  $('toggle').disabled = !state.origin || blocked;
+  $('toggle').disabled = !state.origin || effectiveBlocked;
   $('toggle').textContent = on ? 'Tắt sniff cho site này' : 'Bật sniff cho site này';
   $('unsafe').disabled = !on;
   $('unsafe').checked = on && !!site.allowUnsafe;
@@ -51,18 +99,70 @@ async function load() {
   }
 
   const guardEl = $('guard');
-  if (blocked) {
+  const unlockRow = $('unlockRow');
+  const unlockCb = $('unlockSession');
+  const unlockLabel = $('unlockLabel');
+  if (safety.blocked) {
     guardEl.hidden = false;
     guardEl.className = 'guard guard-danger';
-    guardEl.textContent = 'Trang nhạy cảm (AI/Bank/Auth): đã khóa tự động để bảo vệ tài khoản.';
+    if (safety.severity === 'hard') {
+      guardEl.textContent = 'Trang nhạy cảm lõi (' + safety.reason + '): đã khóa tự động để bảo vệ tài khoản.';
+      unlockRow.className = 'unlock-row unlock-hard';
+      unlockLabel.textContent = 'Cảnh báo trang nhạy cảm lõi: Tôi xác nhận trang này an toàn - mở khóa tạm (chỉ phiên này, không lưu vĩnh viễn)';
+    } else {
+      guardEl.textContent = 'Trang nhạy cảm (' + safety.reason + '): đã khóa tự động để bảo vệ tài khoản.';
+      unlockRow.className = 'unlock-row';
+      unlockLabel.textContent = 'Tôi xác nhận trang này an toàn - mở khóa tạm (chỉ phiên này)';
+    }
+    unlockRow.hidden = false;
+    unlockRow.style.display = '';
+    unlockCb.checked = sessionUnlocked;
   } else if (caution) {
     guardEl.hidden = false;
     guardEl.className = 'guard guard-warn';
     guardEl.textContent = 'Lưu ý: Nên dùng tab ẩn danh hoặc tài khoản phụ khi replay trên trang này.';
+    unlockRow.hidden = true;
+    unlockRow.style.display = 'none';
+    unlockLabel.textContent = '';
+    unlockCb.checked = false;
   } else {
     guardEl.hidden = true;
     guardEl.className = 'guard';
     guardEl.textContent = '';
+    unlockRow.hidden = true;
+    unlockRow.style.display = 'none';
+    unlockLabel.textContent = '';
+    unlockCb.checked = false;
+  }
+
+  const statsEl = $('stats');
+  const statsSummary = $('statsSummary');
+  const statsReasons = $('statsReasons');
+  if (state.origin && state.tab && state.tab.id != null) {
+    const captured = stats.captured | 0;
+    const reasonParts = [];
+    let totalDropped = 0;
+    for (const [key, label] of DROP_REASON_LABELS) {
+      const count = stats[key] | 0;
+      if (count > 0) {
+        totalDropped += count;
+        reasonParts.push(count + ' ' + label);
+      }
+    }
+    statsEl.hidden = false;
+    statsSummary.textContent = 'Đã bắt: ' + captured + ' gói | Đã bỏ: ' + totalDropped + ' gói';
+    if (totalDropped > 0) {
+      statsReasons.hidden = false;
+      statsReasons.textContent = 'Lý do bỏ: ' + reasonParts.join(', ');
+    } else {
+      statsReasons.hidden = true;
+      statsReasons.textContent = '';
+    }
+  } else {
+    statsEl.hidden = true;
+    statsSummary.textContent = '';
+    statsReasons.hidden = true;
+    statsReasons.textContent = '';
   }
 
   const ul = $('drift');
@@ -76,9 +176,18 @@ async function load() {
   }
 }
 
+$('unlockSession').addEventListener('change', async (e) => {
+  const origin = state.origin;
+  if (!origin) return;
+  try {
+    await chrome.runtime.sendMessage({ __gs: 'set_session_unlock', origin, unlocked: !!e.target.checked });
+  } catch (_) {}
+  await load();
+});
+
 $('toggle').addEventListener('click', async () => {
   const origin = state.origin;
-  if (!origin || isHardBlocked(origin)) return;
+  if (!origin || (state.safety && state.safety.blocked && !state.sessionUnlocked)) return;
   const site = state.cfg.origins[origin];
   const on = !!(site && !isExpired(site));
   const origins = Object.assign({}, state.cfg.origins);
@@ -96,6 +205,7 @@ $('toggle').addEventListener('click', async () => {
     await chrome.storage.local.set({ origins });
     try { await chrome.alarms.clear(ttlAlarmName(origin)); } catch (_) {}
     try { await chrome.permissions.remove({ origins: [patternOf(origin)] }); } catch (_) {}
+    try { await chrome.runtime.sendMessage({ __gs: 'set_session_unlock', origin, unlocked: false }); } catch (_) {}
   }
   say('');
   try { await chrome.runtime.sendMessage({ __gs: 'sync_scripts' }); } catch (_) {}

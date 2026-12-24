@@ -2,11 +2,36 @@
 'use strict';
 
 importScripts('safety_guard.js');
-const { SNIFF_TTL_MS, TTL_ALARM_PREFIX, isHardBlocked, isSameRegistrableSite, ttlAlarmName, isExpired } = GhostSafety;
+const { SNIFF_TTL_MS, TTL_ALARM_PREFIX, isBlockedForSession, isSameRegistrableSite, ttlAlarmName, isExpired } = GhostSafety;
 
 const DEFAULTS = { token: '', wsUrl: 'ws://127.0.0.1:8765', origins: {} };   // origins: { "https://x.com": {allowUnsafe:false, expiresAt:0} }
 let cfgCache = null;
 const getCfg = async () => cfgCache || (cfgCache = await chrome.storage.local.get(DEFAULTS));
+
+// Mở khóa tạm theo phiên (chỉ RAM + chrome.storage.session, tuyệt đối không ghi chrome.storage.local)
+const SESSION_UNLOCK_KEY = 'sessionUnlockedOrigins';
+const sessionUnlocked = new Set();
+let sessionUnlockLoaded = false;
+let sessionUnlockPromise = null;
+
+// Thống kê bắt/bỏ gói theo tabId (chỉ RAM, tự hủy khi reload/đổi origin/đóng tab/tắt sniff/khởi động lại trình duyệt)
+const tabStats = new Map();
+const ALLOWED_DROP_REASONS = new Set(['cross_site', 'non_json', 'ignored_noise', 'too_large', 'bridge_offline', 'other_dropped']);
+const STATIC_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|m?js|map|woff2?|ttf|otf|eot|mp4|mp3|webm|avif)$/i;
+const TRACKER_DOMAINS = [
+  'google-analytics.com',
+  'googletagmanager.com',
+  'doubleclick.net',
+  'facebook.net',
+  'hotjar.com',
+  'clarity.ms',
+  'sentry.io',
+  'datadoghq.com',
+  'mixpanel.com',
+  'amplitude.com',
+  'segment.io',
+  'googlesyndication.com',
+];
 
 let ws = null, authed = false, connecting = false, authTimer = null, pingTimer = null, retryTimer = null, backoff = 1000, badTokenFor = null;
 const MAX_WS_PAYLOAD = 2 * 1024 * 1024;
@@ -19,6 +44,125 @@ const setStatus = (status) => { try { chrome.storage.session.set({ status }); } 
 const isLoopbackWs = (s) => { if (typeof s !== 'string') return false; try { const u = new URL(s); return u.protocol === 'ws:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'); } catch (_) { return false; } };
 const patternOf = (origin) => { const u = new URL(origin); return u.protocol + '//' + u.hostname + '/*'; };   // match pattern không có port
 const isOrigin = (s) => { try { return typeof s === 'string' && new URL(s).origin === s; } catch (_) { return false; } };
+
+function createEmptyStats(origin) {
+  return {
+    origin: origin || null,
+    helloTs: Date.now(),
+    captured: 0,
+    cross_site: 0,
+    non_json: 0,
+    ignored_noise: 0,
+    too_large: 0,
+    bridge_offline: 0,
+    other_dropped: 0,
+  };
+}
+function resetTabStats(tabId, origin) {
+  if (tabId == null) return;
+  tabStats.set(tabId, createEmptyStats(origin));
+}
+function clearOriginTabStats(origin) {
+  for (const [id, entry] of tabStats.entries()) {
+    if (entry && entry.origin === origin) tabStats.delete(id);
+  }
+}
+function incTabStat(tabId, field, origin) {
+  if (tabId == null) return;
+  let entry = tabStats.get(tabId);
+  if (!entry) {
+    entry = createEmptyStats(origin);
+    tabStats.set(tabId, entry);
+  } else if (origin && !entry.origin) {
+    entry.origin = origin;
+  }
+  if (field === 'captured' || ALLOWED_DROP_REASONS.has(field)) {
+    entry[field] = (entry[field] || 0) + 1;
+  } else {
+    entry.other_dropped = (entry.other_dropped || 0) + 1;
+  }
+}
+function getTabStatsSnapshot(tabId) {
+  const e = tabId != null ? tabStats.get(tabId) : null;
+  if (!e) {
+    return {
+      captured: 0,
+      cross_site: 0,
+      non_json: 0,
+      ignored_noise: 0,
+      too_large: 0,
+      bridge_offline: 0,
+      other_dropped: 0,
+    };
+  }
+  return {
+    captured: e.captured | 0,
+    cross_site: e.cross_site | 0,
+    non_json: e.non_json | 0,
+    ignored_noise: e.ignored_noise | 0,
+    too_large: e.too_large | 0,
+    bridge_offline: e.bridge_offline | 0,
+    other_dropped: e.other_dropped | 0,
+  };
+}
+
+function isNoiseUrl(urlStr) {
+  let u;
+  try { u = new URL(urlStr); } catch (_) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  const host = (u.hostname || '').toLowerCase().replace(/\.$/, '');
+  for (let i = 0; i < TRACKER_DOMAINS.length; i++) {
+    const d = TRACKER_DOMAINS[i];
+    if (host === d || host.endsWith('.' + d)) return true;
+  }
+  return STATIC_EXT_RE.test(u.pathname || '');
+}
+
+async function ensureSessionUnlocked() {
+  if (sessionUnlockLoaded) return sessionUnlocked;
+  if (!sessionUnlockPromise) {
+    sessionUnlockPromise = (async () => {
+      try {
+        const res = await chrome.storage.session.get(SESSION_UNLOCK_KEY);
+        const list = res && Array.isArray(res[SESSION_UNLOCK_KEY]) ? res[SESSION_UNLOCK_KEY] : [];
+        sessionUnlocked.clear();
+        for (const o of list) {
+          if (isOrigin(o)) sessionUnlocked.add(o);
+        }
+      } catch (_) {}
+      sessionUnlockLoaded = true;
+      return sessionUnlocked;
+    })();
+  }
+  return sessionUnlockPromise;
+}
+async function persistSessionUnlocked() {
+  try {
+    await chrome.storage.session.set({ [SESSION_UNLOCK_KEY]: Array.from(sessionUnlocked) });
+  } catch (_) {}
+}
+async function removeSessionUnlock(origin) {
+  const unlocked = await ensureSessionUnlocked();
+  if (unlocked.delete(origin)) {
+    await persistSessionUnlocked();
+  }
+}
+async function setSessionUnlock(origin, flag) {
+  if (!isOrigin(origin)) return { ok: false, unlocked: false };
+  const unlocked = await ensureSessionUnlocked();
+  if (flag) {
+    unlocked.add(origin);
+    await persistSessionUnlocked();
+  } else {
+    const had = unlocked.delete(origin);
+    if (had) await persistSessionUnlocked();
+    const cur = await getCfg();
+    if (cur.origins && cur.origins[origin] && isBlockedForSession(origin, unlocked)) {
+      await disarmOrigin(origin);
+    }
+  }
+  return { ok: true, unlocked: unlocked.has(origin) };
+}
 
 // ------------------------------------------------------------------ WebSocket
 function sendWS(obj) {
@@ -34,6 +178,15 @@ function sendWS(obj) {
   }
   if (ws && ws.readyState === WebSocket.OPEN && authed) { ws.send(raw); return true; }
   return false;
+}
+function sendCapturedWS(obj) {
+  let raw;
+  try { raw = JSON.stringify(obj); } catch (_) { return 'other_dropped'; }
+  if (raw.length > MAX_WS_PAYLOAD) return 'too_large';
+  if (ws && ws.readyState === WebSocket.OPEN && authed) {
+    try { ws.send(raw); return 'captured'; } catch (_) { return 'bridge_offline'; }
+  }
+  return 'bridge_offline';
 }
 function clearTimers() { clearTimeout(authTimer); clearInterval(pingTimer); authTimer = pingTimer = null; }
 function scheduleReconnect() {
@@ -135,6 +288,8 @@ async function removeUnusedPermission(origin, remainingOrigins) {
 
 async function disarmOrigin(origin) {
   try { await chrome.alarms.clear(ttlAlarmName(origin)); } catch (_) {}
+  await removeSessionUnlock(origin);
+  clearOriginTabStats(origin);
   const cur = await chrome.storage.local.get(DEFAULTS);
   const origins = Object.assign({}, cur.origins);
   if (origins[origin]) {
@@ -148,6 +303,7 @@ async function disarmOrigin(origin) {
 }
 
 async function pruneAndSyncAlarms() {
+  const unlocked = await ensureSessionUnlocked();
   const cur = await chrome.storage.local.get(DEFAULTS);
   const origins = Object.assign({}, cur.origins);
   const now = Date.now();
@@ -155,7 +311,7 @@ async function pruneAndSyncAlarms() {
   let changed = false;
 
   for (const [origin, site] of Object.entries(origins)) {
-    if (!isOrigin(origin) || isHardBlocked(origin) || isExpired(site, now)) {
+    if (!isOrigin(origin) || isBlockedForSession(origin, unlocked) || isExpired(site, now)) {
       delete origins[origin];
       removed.push(origin);
       changed = true;
@@ -170,6 +326,8 @@ async function pruneAndSyncAlarms() {
     await chrome.storage.local.set({ origins });
     for (const o of removed) {
       try { await chrome.alarms.clear(ttlAlarmName(o)); } catch (_) {}
+      await removeSessionUnlock(o);
+      clearOriginTabStats(o);
       await removeUnusedPermission(o, origins);
       await dropOriginTabs(o);
     }
@@ -233,14 +391,15 @@ async function handleReplay(m) {
 const fail = (error) => ({ status: 0, body: null, error });
 
 async function routeReplay(m) {
+  const unlocked = await ensureSessionUnlocked();
   if (!isOrigin(m.origin)) return fail('bad_origin');
-  if (isHardBlocked(m.origin)) return fail('hard_blocked_origin');
+  if (isBlockedForSession(m.origin, unlocked)) return fail('hard_blocked_origin');
   const c = await getCfg();
   const site = c.origins[m.origin];
   if (!site) return fail('origin_not_allowed');                    // người dùng chưa bật site này
   if (isExpired(site)) { await disarmOrigin(m.origin); return fail('origin_expired'); }
   let u; try { u = new URL(m.url); } catch (_) { return fail('bad_url'); }
-  if (isHardBlocked(u.href)) return fail('hard_blocked_origin');
+  if (isBlockedForSession(u.href, unlocked)) return fail('hard_blocked_origin');
   if (u.origin !== m.origin) return fail('cross_origin');
   const method = String(m.method || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD' && !site.allowUnsafe) return fail('unsafe_method_blocked');
@@ -269,18 +428,34 @@ async function routeReplay(m) {
 
 // ------------------------------------------------------------------ sniff: content -> server
 async function onCaptured(m, sender) {
-  if (!m || typeof m !== 'object' || typeof m.url !== 'string' || !m.url || !sender || !sender.url || sender.frameId !== 0) return;
-  let origin; try { origin = new URL(sender.url).origin; } catch (_) { return; }
-  let targetOrigin; try { targetOrigin = new URL(m.url, sender.url).origin; } catch (_) { return; }
-  if (isHardBlocked(origin) || isHardBlocked(targetOrigin) || isHardBlocked(m.url)) return;
+  if (!sender || !sender.tab || sender.tab.id == null || sender.frameId !== 0) return;
+  const tabId = sender.tab.id;
+  if (!m || typeof m !== 'object' || typeof m.url !== 'string' || !m.url || !sender.url) {
+    incTabStat(tabId, 'other_dropped');
+    return;
+  }
+  let origin; try { origin = new URL(sender.url).origin; } catch (_) { incTabStat(tabId, 'other_dropped'); return; }
+  let targetOrigin; try { targetOrigin = new URL(m.url, sender.url).origin; } catch (_) { incTabStat(tabId, 'other_dropped', origin); return; }
   const c = await getCfg();
   const site = c.origins[origin];
   if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return; }
+  const unlocked = await ensureSessionUnlocked();
+  if (isBlockedForSession(origin, unlocked) || isBlockedForSession(targetOrigin, unlocked) || isBlockedForSession(m.url, unlocked)) {
+    incTabStat(tabId, 'other_dropped', origin);
+    return;
+  }
+  if (isNoiseUrl(m.url)) {
+    incTabStat(tabId, 'ignored_noise', origin);
+    return;
+  }
   if (targetOrigin !== origin) {
     const targetSite = c.origins[targetOrigin];
     const targetArmed = !!(targetSite && !isExpired(targetSite));
     if (targetSite && isExpired(targetSite)) disarmOrigin(targetOrigin);
-    if (!targetArmed && !isSameRegistrableSite(origin, targetOrigin)) return;
+    if (!targetArmed && !isSameRegistrableSite(origin, targetOrigin, unlocked)) {
+      incTabStat(tabId, 'cross_site', origin);
+      return;
+    }
   }
   const out = {
     type: 'CAPTURED_API',
@@ -292,23 +467,52 @@ async function onCaptured(m, sender) {
     unreplayable: !!m.unreplayable
   };
   if (m.req_headers && typeof m.req_headers === 'object') out.req_headers = m.req_headers;   // chỉ header an toàn (đã lọc ở page_hook)
-  if (!sendWS(out)) { outbox.push(out); if (outbox.length > 50) outbox.shift(); }
+  const outcome = sendCapturedWS(out);
+  incTabStat(tabId, outcome, origin);
+}
+
+async function onDropped(reason, sender) {
+  if (!sender || !sender.tab || sender.tab.id == null || sender.frameId !== 0 || !sender.url) return;
+  let origin; try { origin = new URL(sender.url).origin; } catch (_) { return; }
+  const c = await getCfg();
+  const site = c.origins[origin];
+  if (!site || isExpired(site)) return;
+  const field = ALLOWED_DROP_REASONS.has(reason) ? reason : 'other_dropped';
+  incTabStat(sender.tab.id, field, origin);
 }
 
 async function onHello(sender) {
   if (!sender || !sender.tab || sender.frameId !== 0 || !sender.url) return { sniff: false };
   let origin; try { origin = new URL(sender.url).origin; } catch (_) { return { sniff: false }; }   // không tin origin do content tự khai
-  if (isHardBlocked(origin)) return { sniff: false };
+  const unlocked = await ensureSessionUnlocked();
+  if (isBlockedForSession(origin, unlocked)) return { sniff: false };
   const site = (await getCfg()).origins[origin];
   if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return { sniff: false }; }
   await registerTab(sender.tab.id, origin);
+  resetTabStats(sender.tab.id, origin);
   return { sniff: true, allowUnsafe: !!site.allowUnsafe };
 }
 
 chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   if (!req || !req.__gs) return;
   if (req.__gs === 'hello') { onHello(sender).then(sendResponse, () => sendResponse({ sniff: false })); return true; }
-  if (req.__gs === 'captured') { onCaptured(req.msg, sender); }
+  if (req.__gs === 'captured') { onCaptured(req.msg, sender); return; }
+  if (req.__gs === 'dropped') { onDropped(req.reason, sender); return; }
+  if (req.__gs === 'set_session_unlock') {
+    setSessionUnlock(req.origin, !!req.unlocked).then(sendResponse, () => sendResponse({ ok: false, unlocked: false }));
+    return true;
+  }
+  if (req.__gs === 'get_session_unlock') {
+    ensureSessionUnlocked().then(
+      (s) => sendResponse({ ok: true, unlocked: isOrigin(req.origin) && s.has(req.origin) }),
+      () => sendResponse({ ok: false, unlocked: false }),
+    );
+    return true;
+  }
+  if (req.__gs === 'get_tab_stats') {
+    sendResponse({ ok: true, stats: getTabStatsSnapshot(req.tabId) });
+    return;
+  }
   if (req.__gs === 'sync_scripts') {
     cfgCache = null;
     pruneAndSyncAlarms().then(syncScripts).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
@@ -324,11 +528,12 @@ function syncScripts() {
 
 async function syncScriptsImpl() {
   try {
+    const unlocked = await ensureSessionUnlocked();
     const c = await getCfg();
     const now = Date.now();
     const matches = [];
     for (const [o, site] of Object.entries(c.origins)) {
-      if (isHardBlocked(o) || isExpired(site, now)) continue;
+      if (isBlockedForSession(o, unlocked) || isExpired(site, now)) continue;
       try { const p = patternOf(o); if (await chrome.permissions.contains({ origins: [p] })) matches.push(p); } catch (_) {}
     }
     const unique = Array.from(new Set(matches));
@@ -353,20 +558,53 @@ async function syncScriptsImpl() {
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area !== 'local') return;
   cfgCache = null;
-  if (ch.origins) { pruneAndSyncAlarms().then(syncScripts); }
+  if (ch.origins) {
+    const oldO = ch.origins.oldValue || {};
+    const newO = ch.origins.newValue || {};
+    for (const o of Object.keys(oldO)) {
+      if (!newO[o]) {
+        removeSessionUnlock(o);
+        clearOriginTabStats(o);
+      }
+    }
+    pruneAndSyncAlarms().then(syncScripts);
+  }
   if (ch.token || ch.wsUrl) {
     badTokenFor = null; backoff = 1000;
     if (ws) { try { ws.close(1000); } catch (_) {} }
     connect();
   }
 });
-chrome.tabs.onRemoved.addListener((id) => { dropTab(id); });
+chrome.tabs.onRemoved.addListener((id) => { dropTab(id); tabStats.delete(id); });
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  const entry = tabStats.get(tabId);
+  if (!entry) return;
+  if (changeInfo.url) {
+    let newOrigin = null;
+    try { newOrigin = new URL(changeInfo.url).origin; } catch (_) {}
+    if (newOrigin !== entry.origin) {
+      tabStats.delete(tabId);
+      return;
+    }
+  }
+  if (changeInfo.status === 'loading' && Date.now() - entry.helloTs > 500) {
+    tabStats.delete(tabId);
+  }
+});
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'gs-keep') { pruneAndSyncAlarms(); connect(); }
   else if (a.name.startsWith(TTL_ALARM_PREFIX)) { disarmOrigin(a.name.slice(TTL_ALARM_PREFIX.length)); }
 });
 chrome.runtime.onInstalled.addListener(() => { pruneAndSyncAlarms().then(syncScripts); connect(); });
-chrome.runtime.onStartup.addListener(() => { pruneAndSyncAlarms().then(syncScripts); connect(); });
+chrome.runtime.onStartup.addListener(() => {
+  sessionUnlocked.clear();
+  sessionUnlockLoaded = true;
+  sessionUnlockPromise = null;
+  tabStats.clear();
+  try { chrome.storage.session.remove(SESSION_UNLOCK_KEY); } catch (_) {}
+  pruneAndSyncAlarms().then(syncScripts);
+  connect();
+});
 
 chrome.alarms.create('gs-keep', { periodInMinutes: 0.5 });   // đánh thức SW + reconnect nếu rớt
 pruneAndSyncAlarms().then(syncScripts);

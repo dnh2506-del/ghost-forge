@@ -26,12 +26,14 @@ import random
 import re
 import sqlite3
 import sys
+import threading
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from forge_store import deserialize_S
 from sniffer_core import to_json_schema
 
+VERSION = "0.2.1"
 DEFAULT_MOCK_HOST = "127.0.0.1"
 DEFAULT_MOCK_PORT = 8766
 DEFAULT_MOCK_SEED = 42
@@ -165,6 +167,22 @@ def _compile_response_schema(res_schema_json: str | None) -> dict[str, Any]:
     return to_json_schema(s)
 
 
+def _file_sig(path: Path) -> tuple[int, int]:
+    """Return (mtime_ns, size) for a file, or (0, 0) if missing/inaccessible."""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _db_signature(db_path: str | Path) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return ((mtime_ns, size), (mtime_ns, size)) for db_path and db_path-wal."""
+    path = Path(db_path)
+    wal_path = Path(f"{path}-wal")
+    return (_file_sig(path), _file_sig(wal_path))
+
+
 def load_mock_routes(
     db_path: str | Path,
     *,
@@ -189,22 +207,18 @@ def load_mock_routes(
                 f"File DB '{path}' chua co bang 'endpoints'. Hay bien dich traffic truoc khi chay mock."
             )
 
+        rows = conn.execute(
+            """
+            SELECT host, method, path_template, res_schema_json, status_codes_json, hit_count
+            FROM endpoints
+            """
+        ).fetchall()
         if domain:
-            rows = conn.execute(
-                """
-                SELECT host, method, path_template, res_schema_json, status_codes_json, hit_count
-                FROM endpoints
-                WHERE LOWER(host) = LOWER(?)
-                """,
-                (domain.strip(),),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT host, method, path_template, res_schema_json, status_codes_json, hit_count
-                FROM endpoints
-                """
-            ).fetchall()
+            domain_filter = domain.strip()
+            rows = [
+                r for r in rows
+                if _host_matches_domain(str(r["host"]), domain_filter)
+            ]
     finally:
         conn.close()
 
@@ -250,19 +264,18 @@ def load_mock_routes(
     )
 
     warnings: list[str] = []
-    if not domain:
-        grouped: dict[tuple[str, str], list[MockRoute]] = defaultdict(list)
-        for r in routes:
-            grouped[(r.method, r.normalized_path)].append(r)
-        for (method, norm_path), group in sorted(grouped.items()):
-            distinct_domains = sorted({r.domain for r in group})
-            if len(distinct_domains) > 1:
-                chosen = group[0]
-                warnings.append(
-                    f'Canh bao trung route "{method} {norm_path}" giua cac domain '
-                    f"{', '.join(distinct_domains)} - tu dong chon \"{chosen.domain}\" "
-                    f"(hit_count cao nhat, sau do thu tu A-Z). Dung --domain <host> de co dinh."
-                )
+    grouped: dict[tuple[str, str], list[MockRoute]] = defaultdict(list)
+    for r in routes:
+        grouped[(r.method, r.normalized_path)].append(r)
+    for (method, norm_path), group in sorted(grouped.items()):
+        distinct_domains = sorted({r.domain for r in group})
+        if len(distinct_domains) > 1:
+            chosen = group[0]
+            warnings.append(
+                f'Canh bao trung route "{method} {norm_path}" giua cac domain '
+                f"{', '.join(distinct_domains)} - tu dong chon \"{chosen.domain}\" "
+                f"(hit_count cao nhat, sau do thu tu A-Z). Dung --domain <host> de co dinh."
+            )
 
     return routes, warnings
 
@@ -451,19 +464,70 @@ def generate_mock_value(
     return None
 
 
-def _render_index_html(routes: list[MockRoute], *, seed: int) -> str:
-    """Render a minimal dark-themed HTML catalog of loaded mock routes (XSS-safe)."""
-    grouped: dict[str, list[MockRoute]] = defaultdict(list)
+_MULTI_PART_PUBLIC_SUFFIXES = frozenset({
+    "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn",
+    "co.uk", "org.uk", "ac.uk",
+    "com.au", "net.au", "org.au",
+    "co.jp", "ne.jp", "or.jp",
+    "com.sg", "com.tw", "com.hk", "co.kr", "co.in",
+    "com.br", "com.mx", "co.nz", "com.id", "com.my", "com.ph", "com.th",
+})
+_IPV4_RX = re.compile(r"^\d+(?:\.\d+){3}$")
+
+
+def _site_key(host: str) -> str:
+    """Extract registrable-like site key so subdomains group together."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or ":" in h or _IPV4_RX.fullmatch(h):
+        return h
+    labels = [p for p in h.split(".") if p]
+    if len(labels) < 2:
+        return h
+    last_two = ".".join(labels[-2:])
+    if last_two in _MULTI_PART_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return last_two
+
+
+def _host_matches_domain(host: str, domain_filter: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    d = (domain_filter or "").strip().lower().rstrip(".")
+    return bool(d) and (h == d or h.endswith("." + d))
+
+
+def _render_index_html(
+    routes: list[MockRoute],
+    *,
+    seed: int,
+    active_domain: str | None = None,
+) -> str:
+    """Render a minimal dark-themed HTML catalog of loaded mock routes (XSS-safe, 0 JS)."""
+    site_counts: dict[str, int] = defaultdict(int)
     for route in routes:
+        site_counts[_site_key(route.domain)] += 1
+
+    active = (active_domain or "").strip().lower().rstrip(".") or None
+    if active:
+        visible_routes = [r for r in routes if _host_matches_domain(r.domain, active)]
+    else:
+        visible_routes = list(routes)
+
+    grouped: dict[str, list[MockRoute]] = defaultdict(list)
+    for route in visible_routes:
         grouped[route.domain].append(route)
 
+    sorted_domains = sorted(grouped.keys(), key=lambda d: (_site_key(d), d))
     sections: list[str] = []
-    for domain in sorted(grouped.keys()):
+    for domain in sorted_domains:
         items: list[str] = []
-        for route in grouped[domain]:
-            method_esc = html.escape(route.method)
-            tpl_esc = html.escape(route.path_template)
-            status_esc = html.escape(str(route.status_code))
+        sorted_routes = sorted(
+            grouped[domain],
+            key=lambda r: (r.path_template, r.method),
+        )
+        for route in sorted_routes:
+            method_esc = html.escape(route.method, quote=True)
+            tpl_esc = html.escape(route.path_template, quote=True)
+            status_esc = html.escape(str(route.status_code), quote=True)
             method_cls = "m-get" if route.method == "GET" else "m-other"
             if route.method == "GET":
                 sample_path = re.sub(r"\{[^/}]+\}", "12345", route.base_path)
@@ -475,28 +539,57 @@ def _render_index_html(routes: list[MockRoute], *, seed: int) -> str:
                 f'<li><span class="badge {method_cls}">{method_esc}</span> '
                 f'{path_html} <span class="code">{status_esc}</span></li>'
             )
-        domain_esc = html.escape(domain)
+        domain_esc = html.escape(domain, quote=True)
         sections.append(
             f'<section class="card"><h2>{domain_esc}</h2><ul>{"".join(items)}</ul></section>'
         )
 
-    seed_esc = html.escape(str(seed))
-    count_esc = html.escape(str(len(routes)))
-    body_sections = "".join(sections)
+    pills: list[str] = []
+    all_cls = "pill active" if not active else "pill"
+    total_count_esc = html.escape(str(len(routes)), quote=True)
+    pills.append(f'<a class="{all_cls}" href="/">All ({total_count_esc})</a>')
+    for site in sorted(site_counts.keys()):
+        site_esc = html.escape(site, quote=True)
+        href_esc = html.escape(f"/?domain={quote(site, safe='')}", quote=True)
+        scount_esc = html.escape(str(site_counts[site]), quote=True)
+        pill_cls = "pill active" if active == site else "pill"
+        pills.append(f'<a class="{pill_cls}" href="{href_esc}">{site_esc} ({scount_esc})</a>')
+    filter_bar = f'<nav class="filters" aria-label="Domain filter">{"".join(pills)}</nav>\n'
+
+    if sections:
+        body_sections = "".join(sections)
+    elif active:
+        active_esc = html.escape(active, quote=True)
+        body_sections = (
+            f'<p class="empty">Khong co route nao khop domain &quot;{active_esc}&quot;.</p>'
+        )
+    else:
+        body_sections = '<p class="empty">Chua co route nao.</p>'
+
+    seed_esc = html.escape(str(seed), quote=True)
+    visible_count_esc = html.escape(str(len(visible_routes)), quote=True)
     return (
         "<!doctype html>\n"
         '<html lang="vi">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
-        "<title>ghost-forge Auto-Mock Server (v0.2.0)</title>\n"
+        f"<title>ghost-forge Auto-Mock Server (v{VERSION})</title>\n"
         "<style>\n"
         "body{margin:0;padding:24px;background:#0d1117;color:#e6edf3;"
         "font:14px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}\n"
         "main{max-width:920px;margin:0 auto}\n"
         "h1{margin:0 0 8px;font-size:20px;color:#f0f6fc}\n"
         "h2{margin:0 0 10px;font-size:15px;color:#58a6ff}\n"
-        ".meta{margin:0 0 20px;color:#8b949e}\n"
+        ".meta{margin:0 0 14px;color:#8b949e}\n"
         ".meta a{color:#79c0ff;text-decoration:none;margin-right:12px}\n"
         ".meta a:hover{text-decoration:underline}\n"
+        ".filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 18px}\n"
+        ".pill{display:inline-block;padding:4px 10px;border-radius:999px;"
+        "background:#161b22;border:1px solid #30363d;color:#c9d1d9;"
+        "font-size:12px;text-decoration:none}\n"
+        ".pill:hover{border-color:#58a6ff;color:#f0f6fc;text-decoration:none}\n"
+        ".pill.active{background:#1f6feb;border-color:#388bfd;color:#ffffff}\n"
+        ".empty{padding:16px;background:#161b22;border:1px solid #30363d;"
+        "border-radius:8px;color:#8b949e}\n"
         ".card{background:#161b22;border:1px solid #30363d;border-radius:8px;"
         "padding:14px 16px;margin-bottom:14px}\n"
         "ul{list-style:none;margin:0;padding:0}\n"
@@ -510,10 +603,11 @@ def _render_index_html(routes: list[MockRoute], *, seed: int) -> str:
         ".m-other{background:#d2992233;color:#e3b341;border:1px solid #d2992266}\n"
         ".code{color:#8b949e;font-size:12px;margin-left:6px}\n"
         "</style>\n</head>\n<body>\n<main>\n"
-        "<h1>ghost-forge Auto-Mock Server (v0.2.0)</h1>\n"
-        f'<p class="meta">{count_esc} routes | seed={seed_esc} | '
+        f"<h1>ghost-forge Auto-Mock Server (v{VERSION})</h1>\n"
+        f'<p class="meta">{visible_count_esc} routes | seed={seed_esc} | '
         '<a href="/__mock/routes">/__mock/routes</a>'
         '<a href="/__mock/health">/__mock/health</a></p>\n'
+        f"{filter_bar}"
         f"{body_sections}\n"
         "</main>\n</body>\n</html>\n"
     )
@@ -530,17 +624,59 @@ class MockHTTPServer(http.server.ThreadingHTTPServer):
         warnings: list[str],
         *,
         seed: int = DEFAULT_MOCK_SEED,
+        db_path: str | Path | None = None,
+        domain: str | None = None,
     ) -> None:
-        self.routes = routes
-        self.warnings = warnings
+        self.routes = list(routes)
+        self.warnings = list(warnings)
         self.seed = seed
+        self.db_path = Path(db_path) if db_path is not None else None
+        self.domain = domain
+        self._reload_lock = threading.Lock()
+        self._db_sig = _db_signature(self.db_path) if self.db_path is not None else None
         self.bind_host = server_address[0]
         super().__init__(server_address, _MockRequestHandler)
         self.actual_port = int(self.server_address[1])
 
-    def match_route(self, method: str, path: str) -> MockRoute | None:
+    def _maybe_reload(self) -> bool:
+        """Reload routes from SQLite (read-only) if db or db-wal signature changed."""
+        if self.db_path is None:
+            return False
+        sig = _db_signature(self.db_path)
+        with self._reload_lock:
+            if sig == self._db_sig:
+                return False
+            try:
+                new_routes, new_warnings = load_mock_routes(
+                    self.db_path,
+                    domain=self.domain,
+                )
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                if sys.stderr is not None:
+                    print(
+                        f"[MockServer] Canh bao: hot-reload that bai ({type(exc).__name__}: {exc}), giu nguyen route cu.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return False
+            self.routes = new_routes
+            self.warnings = new_warnings
+            self._db_sig = sig
+            return True
+
+    def get_routes(self) -> list[MockRoute]:
+        with self._reload_lock:
+            return list(self.routes)
+
+    def match_route(
+        self,
+        method: str,
+        path: str,
+        routes: list[MockRoute] | None = None,
+    ) -> MockRoute | None:
         m = method.upper()
-        for route in self.routes:
+        active_routes = routes if routes is not None else self.get_routes()
+        for route in active_routes:
             if route.method == m and route.regex.match(path):
                 return route
         return None
@@ -652,7 +788,10 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         self._drain_body()
-        req_path = urlsplit(self.path).path or "/"
+        self.server._maybe_reload()
+        routes = self.server.get_routes()
+        parsed_url = urlsplit(self.path)
+        req_path = parsed_url.path or "/"
         head_only = method == "HEAD"
         effective_method = "GET" if head_only else method
 
@@ -661,7 +800,7 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
                 http.HTTPStatus.OK,
                 {
                     "status": "ok",
-                    "routes_loaded": len(self.server.routes),
+                    "routes_loaded": len(routes),
                     "seed": self.server.seed,
                     "host": self.server.bind_host,
                     "port": self.server.actual_port,
@@ -675,7 +814,7 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(
                 http.HTTPStatus.OK,
                 {
-                    "count": len(self.server.routes),
+                    "count": len(routes),
                     "routes": [
                         {
                             "method": r.method,
@@ -683,7 +822,7 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
                             "path_template": r.path_template,
                             "status_code": r.status_code,
                         }
-                        for r in self.server.routes
+                        for r in routes
                     ],
                 },
                 cors_headers=cors,
@@ -691,12 +830,18 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        route = self.server.match_route(effective_method, req_path)
+        route = self.server.match_route(effective_method, req_path, routes=routes)
         if route is None:
             if effective_method == "GET" and req_path == "/":
                 accept = (self.headers.get("Accept") or "").lower()
                 if "text/html" in accept:
-                    page = _render_index_html(self.server.routes, seed=self.server.seed)
+                    q = parse_qs(parsed_url.query)
+                    active_domain = (q.get("domain") or [""])[0].strip() or None
+                    page = _render_index_html(
+                        routes,
+                        seed=self.server.seed,
+                        active_domain=active_domain,
+                    )
                     self._send_html(
                         http.HTTPStatus.OK,
                         page,
@@ -708,10 +853,10 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
                     http.HTTPStatus.OK,
                     {
                         "status": "ok",
-                        "version": "0.2.0",
+                        "version": VERSION,
                         "routes_url": "/__mock/routes",
                         "health_url": "/__mock/health",
-                        "count": len(self.server.routes),
+                        "count": len(routes),
                     },
                     cors_headers=cors,
                     head_only=head_only,
@@ -771,7 +916,14 @@ def create_mock_server(
     """Create a configured loopback-only MockHTTPServer."""
     bind_host = validate_bind_host(host)
     routes, warnings = load_mock_routes(db_path, domain=domain)
-    return MockHTTPServer((bind_host, int(port)), routes, warnings, seed=seed)
+    return MockHTTPServer(
+        (bind_host, int(port)),
+        routes,
+        warnings,
+        seed=seed,
+        db_path=db_path,
+        domain=domain,
+    )
 
 
 def run_mock_server(

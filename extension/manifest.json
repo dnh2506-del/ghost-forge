@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ghost Sniffer",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Passive API sniffer + same-origin replay bridge for a local MCP server (dev tool).",
   "minimum_chrome_version": "116",
   "permissions": [
