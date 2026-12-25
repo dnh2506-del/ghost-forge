@@ -33,7 +33,7 @@ from sniffer_core import drift_score, evaluate
 from ws_bridge import WSBridge, _is_error_payload
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "ghost-forge", "version": "0.2.1"}
+SERVER_INFO = {"name": "ghost-forge", "version": "0.3.0"}
 MAX_RESPONSE_BYTES = 128 * 1024
 _PATH_PARAM_RX = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 _UNSAFE_PARAM_RX = re.compile(r"(/|\\|%2e|%2f|%5c|[\x00-\x1f\x7f])", re.I)

@@ -8,6 +8,8 @@ PII-safe skeletons, unreplayable flags, and drift history in SQLite (forge.db).
 from __future__ import annotations
 
 from contextlib import contextmanager
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -19,10 +21,16 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sniffer_core import DriftMonitor, S, kind, optional, to_json_schema
 
 DEFAULT_DB_PATH = "forge.db"
+
+MAX_WS_FRAME_BYTES = 64 * 1024          # 64 KiB per frame
+MAX_WS_FRAMES_PER_SESSION = 500         # 500 frames per session
+MAX_WS_SESSION_BYTES = 2 * 1024 * 1024  # 2 MiB per session
+MAX_WS_SESSIONS_PER_HOST = 20           # ring-buffer cap per host
 
 _SENSITIVE_HEADER_EXACT = frozenset({
     "cookie",
@@ -79,9 +87,22 @@ _PRIVATE_IP_RX = re.compile(
 
 _MAX_DEPTH = 32
 
+_WS_PLAIN_SECRET_PATTERNS = (
+    # JSON-ish / dict-ish quoted pairs in non-JSON frames (e.g. Socket.IO "42[...]" or STOMP)
+    re.compile(
+        r"""(["']?(?:authorization|proxy-authorization|set-cookie|cookie|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth|api[-_]?key|apikey|secret|session[-_]?id|session|password|passwd|jwt|bearer|csrf|xsrf|sig|signature)["']?\s*[:=]\s*)(["'])(.*?)\2""",
+        re.IGNORECASE,
+    ),
+    # Unquoted key=value or key: value pairs
+    re.compile(
+        r"""(\b(?:authorization|proxy-authorization|set-cookie|cookie|token|access[-_]?token|refresh[-_]?token|id[-_]?token|auth|api[-_]?key|apikey|secret|session[-_]?id|password|passwd|jwt|csrf|xsrf|sig|signature)\s*[:=]\s*)([^\s\r\n,&;"'}\]]+)""",
+        re.IGNORECASE,
+    ),
+)
 
-def is_sensitive_host(host: str) -> bool:
-    """Server-side defense-in-depth blocklist for AI, Auth, Cloud, Banking, loopback, and LAN hosts."""
+
+def is_loopback_or_private_host(host: str) -> bool:
+    """Return True for empty, loopback, .local/.internal, or private LAN IP hosts."""
     h = (host or "").strip().lower()
     if h.startswith("["):
         h = h[1:].split("]", 1)[0]
@@ -94,12 +115,34 @@ def is_sensitive_host(host: str) -> bool:
         return True
     if _PRIVATE_IP_RX.match(h):
         return True
+    return False
+
+
+def is_sensitive_host(host: str) -> bool:
+    """Server-side defense-in-depth blocklist for AI, Auth, Cloud, Banking, loopback, and LAN hosts."""
+    if is_loopback_or_private_host(host):
+        return True
+    h = (host or "").strip().lower()
+    if h.startswith("["):
+        h = h[1:].split("]", 1)[0]
+    else:
+        if h.count(":") == 1:
+            h = h.split(":", 1)[0]
     for suffix in _SENSITIVE_HOST_SUFFIXES:
         if h == suffix or h.endswith("." + suffix):
             return True
     if _SENSITIVE_HOST_LABEL_RX.search(h):
         return True
     return False
+
+
+def is_host_blocked(host: str, *, user_unlocked: bool = False) -> bool:
+    """Check host safety honoring temporary per-session unlock ONLY for non-loopback/non-LAN domains."""
+    if is_loopback_or_private_host(host):
+        return True
+    if user_unlocked is True:
+        return False
+    return is_sensitive_host(host)
 
 
 def scrub_sensitive_payload(obj: Any, _depth: int = 0) -> Any:
@@ -185,6 +228,46 @@ def strip_sensitive_query(query: dict[str, Any] | None) -> dict[str, Any]:
         for k, v in query.items()
         if not _SENSITIVE_KEY_RX.search(str(k))
     }
+
+
+def redact_ws_url(url: str) -> str:
+    """Redact sensitive query parameters and strip fragment from a WS/SSE URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if not parts.query:
+        return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", "", ""))
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    redacted = [
+        (k, "REDACTED" if _SENSITIVE_KEY_RX.search(k) else v)
+        for k, v in pairs
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", urlencode(redacted, doseq=True), ""))
+
+
+def _redact_plain_ws_text(text: str) -> str:
+    """Scrub inline secret key=value / key:value fragments inside non-JSON text frames."""
+    out = _WS_PLAIN_SECRET_PATTERNS[0].sub(r"\1\2REDACTED\2", text)
+    out = _WS_PLAIN_SECRET_PATTERNS[1].sub(r"\1REDACTED", out)
+    return out
+
+
+def scrub_ws_frame_payload(payload_text: str, is_json: bool = False) -> tuple[str, bool]:
+    """Scrub sensitive keys from a WS/SSE text frame. Returns (scrubbed_text, is_json)."""
+    stripped = payload_text.lstrip()
+    if is_json or (stripped and stripped[0] in ("{", "[")):
+        try:
+            parsed = json.loads(payload_text)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        else:
+            scrubbed = scrub_sensitive_payload(parsed)
+            return json.dumps(scrubbed, ensure_ascii=False, separators=(",", ":")), True
+    return _redact_plain_ws_text(payload_text), False
 
 
 def make_endpoint_id(host: str, method: str, path_template: str) -> str:
@@ -369,6 +452,37 @@ class EndpointRecord:
         return re.findall(r"\{([a-zA-Z0-9_]+)\}", base_path)
 
 
+@dataclass
+class WSSessionRecord:
+    id: str
+    host: str
+    protocol: str
+    url_redacted: str
+    path: str
+    subprotocol: str
+    frame_count: int
+    total_bytes: int
+    truncated: bool
+    close_code: int | None
+    started_at: float
+    ended_at: float | None
+
+
+@dataclass
+class WSFrameRecord:
+    id: int
+    session_id: str
+    seq: int
+    direction: str
+    delta_ms: int
+    event_name: str
+    is_json: bool
+    payload_text: str
+    payload_bytes: int
+    ts: float
+    is_binary: bool = False
+
+
 class ForgeStore:
     """Thread-safe / single-process SQLite storage for compiled API schemas."""
 
@@ -436,6 +550,43 @@ class ForgeStore:
 
                 CREATE INDEX IF NOT EXISTS idx_drift_events_ep
                     ON drift_events(endpoint_id, ts DESC);
+
+                CREATE TABLE IF NOT EXISTS ws_sessions (
+                    id TEXT PRIMARY KEY,
+                    host TEXT NOT NULL,
+                    protocol TEXT NOT NULL DEFAULT 'ws',
+                    url_redacted TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    subprotocol TEXT NOT NULL DEFAULT '',
+                    frame_count INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    close_code INTEGER,
+                    started_at REAL NOT NULL,
+                    ended_at REAL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ws_sessions_host_started
+                    ON ws_sessions(host, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS ws_frames (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    direction TEXT NOT NULL,
+                    delta_ms INTEGER NOT NULL DEFAULT 0,
+                    event_name TEXT NOT NULL DEFAULT '',
+                    is_json INTEGER NOT NULL DEFAULT 0,
+                    is_binary INTEGER NOT NULL DEFAULT 0,
+                    payload_text TEXT NOT NULL,
+                    payload_bytes INTEGER NOT NULL DEFAULT 0,
+                    ts REAL NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES ws_sessions(id) ON DELETE CASCADE,
+                    UNIQUE(session_id, seq)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ws_frames_session_seq
+                    ON ws_frames(session_id, seq ASC);
                 """
             )
             cols = {
@@ -445,6 +596,14 @@ class ForgeStore:
             if "unreplayable" not in cols:
                 conn.execute(
                     "ALTER TABLE endpoints ADD COLUMN unreplayable INTEGER NOT NULL DEFAULT 0"
+                )
+            ws_frame_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(ws_frames)").fetchall()
+            }
+            if "is_binary" not in ws_frame_cols:
+                conn.execute(
+                    "ALTER TABLE ws_frames ADD COLUMN is_binary INTEGER NOT NULL DEFAULT 0"
                 )
 
     def get_or_create_pairing_token(self, override: str | None = None) -> str:
@@ -743,8 +902,391 @@ class ForgeStore:
             )
             return cur.rowcount > 0
 
+    @staticmethod
+    def _row_to_ws_session(row: sqlite3.Row) -> WSSessionRecord:
+        return WSSessionRecord(
+            id=str(row["id"]),
+            host=str(row["host"]),
+            protocol=str(row["protocol"]),
+            url_redacted=str(row["url_redacted"]),
+            path=str(row["path"]),
+            subprotocol=str(row["subprotocol"] or ""),
+            frame_count=int(row["frame_count"] or 0),
+            total_bytes=int(row["total_bytes"] or 0),
+            truncated=bool(row["truncated"]),
+            close_code=int(row["close_code"]) if row["close_code"] is not None else None,
+            started_at=float(row["started_at"]),
+            ended_at=float(row["ended_at"]) if row["ended_at"] is not None else None,
+        )
+
+    @staticmethod
+    def _row_to_ws_frame(row: sqlite3.Row) -> WSFrameRecord:
+        keys = row.keys()
+        return WSFrameRecord(
+            id=int(row["id"]),
+            session_id=str(row["session_id"]),
+            seq=int(row["seq"]),
+            direction=str(row["direction"]),
+            delta_ms=int(row["delta_ms"] or 0),
+            event_name=str(row["event_name"] or ""),
+            is_json=bool(row["is_json"]),
+            payload_text=str(row["payload_text"]),
+            payload_bytes=int(row["payload_bytes"] or 0),
+            ts=float(row["ts"]),
+            is_binary=bool(row["is_binary"]) if "is_binary" in keys else False,
+        )
+
+    @staticmethod
+    def _delete_ws_sessions_tx(conn: sqlite3.Connection, session_ids: list[str]) -> tuple[int, int]:
+        """Explicitly delete ws_frames before ws_sessions in chunks of 500 (no FK pragma reliance)."""
+        if not session_ids:
+            return 0, 0
+        frames_deleted = 0
+        sessions_deleted = 0
+        chunk_size = 500
+        for i in range(0, len(session_ids), chunk_size):
+            chunk = session_ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            cur_f = conn.execute(
+                f"DELETE FROM ws_frames WHERE session_id IN ({placeholders})",
+                chunk,
+            )
+            frames_deleted += max(0, int(cur_f.rowcount))
+            cur_s = conn.execute(
+                f"DELETE FROM ws_sessions WHERE id IN ({placeholders})",
+                chunk,
+            )
+            sessions_deleted += max(0, int(cur_s.rowcount))
+        return sessions_deleted, frames_deleted
+
+    def _open_ws_session_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        host: str,
+        protocol: str,
+        url: str,
+        path: str,
+        subprotocol: str = "",
+        started_at: float | None = None,
+        user_unlocked: bool = False,
+    ) -> None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id khong hop le.")
+        norm_host = (host or "").strip().lower().rstrip(".")
+        if not norm_host or is_host_blocked(norm_host, user_unlocked=(user_unlocked is True)):
+            raise ValueError(f"Tu choi ghi phien WS/SSE toi host nhay cam hoac loopback: '{norm_host}'.")
+        norm_proto = str(protocol or "ws").strip().lower()
+        if norm_proto not in ("ws", "wss", "sse"):
+            norm_proto = "ws"
+        norm_path = str(path or "/").strip() or "/"
+        if not norm_path.startswith("/"):
+            norm_path = "/" + norm_path
+        url_redacted = redact_ws_url(url)
+        try:
+            ts_start = float(started_at) if started_at is not None else time.time()
+        except (TypeError, ValueError):
+            ts_start = time.time()
+        if ts_start > 1e12:  # convert JS epoch ms to seconds
+            ts_start /= 1000.0
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO ws_sessions (
+                id, host, protocol, url_redacted, path, subprotocol,
+                frame_count, total_bytes, truncated, close_code, started_at, ended_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, NULL)
+            """,
+            (sid, norm_host, norm_proto, url_redacted, norm_path, str(subprotocol or "")[:128], ts_start),
+        )
+
+        # Ring-buffer cap per host: keep newest MAX_WS_SESSIONS_PER_HOST sessions.
+        rows = conn.execute(
+            "SELECT id FROM ws_sessions WHERE host = ? ORDER BY started_at DESC, rowid DESC",
+            (norm_host,),
+        ).fetchall()
+        if len(rows) > MAX_WS_SESSIONS_PER_HOST:
+            evict_ids = [str(r["id"]) for r in rows[MAX_WS_SESSIONS_PER_HOST:]]
+            self._delete_ws_sessions_tx(conn, evict_ids)
+
+    def open_ws_session(
+        self,
+        *,
+        session_id: str,
+        host: str,
+        protocol: str,
+        url: str,
+        path: str,
+        subprotocol: str = "",
+        started_at: float | None = None,
+        user_unlocked: bool = False,
+    ) -> WSSessionRecord:
+        """Create a WS/SSE session (idempotent) enforcing sensitive-host guard & host ring-buffer."""
+        with self._connect() as conn:
+            self._open_ws_session_tx(
+                conn,
+                session_id=session_id,
+                host=host,
+                protocol=protocol,
+                url=url,
+                path=path,
+                subprotocol=subprotocol,
+                started_at=started_at,
+                user_unlocked=(user_unlocked is True),
+            )
+            row = conn.execute("SELECT * FROM ws_sessions WHERE id = ?", (str(session_id).strip(),)).fetchone()
+            assert row is not None
+            return self._row_to_ws_session(row)
+
+    def append_ws_frames(
+        self,
+        session_id: str,
+        frames: list[dict[str, Any]],
+        *,
+        fallback_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Append scrubbed text/JSON frames to a WS/SSE session enforcing all hard caps."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id khong hop le.")
+        now = time.time()
+        inserted = 0
+        dropped_too_large = 0
+        dropped_capped = 0
+
+        with self._connect() as conn:
+            sess = conn.execute(
+                "SELECT host, path, frame_count, total_bytes, truncated, ended_at FROM ws_sessions WHERE id = ?",
+                (sid,),
+            ).fetchone()
+            if sess is None:
+                if not fallback_meta:
+                    return {
+                        "session_id": sid,
+                        "host": "",
+                        "path": "/",
+                        "inserted": 0,
+                        "frame_count": 0,
+                        "total_bytes": 0,
+                        "truncated": False,
+                        "dropped_too_large": 0,
+                        "dropped_capped": len(frames),
+                        "session_missing": True,
+                    }
+                self._open_ws_session_tx(
+                    conn,
+                    session_id=sid,
+                    host=str(fallback_meta.get("host") or ""),
+                    protocol=str(fallback_meta.get("protocol") or "ws"),
+                    url=str(fallback_meta.get("url") or ""),
+                    path=str(fallback_meta.get("path") or "/"),
+                    subprotocol=str(fallback_meta.get("subprotocol") or ""),
+                    started_at=fallback_meta.get("started_at"),
+                    user_unlocked=bool(fallback_meta.get("user_unlocked") is True),
+                )
+                sess = conn.execute(
+                    "SELECT host, path, frame_count, total_bytes, truncated, ended_at FROM ws_sessions WHERE id = ?",
+                    (sid,),
+                ).fetchone()
+                assert sess is not None
+
+            sess_host = str(sess["host"] or "")
+            sess_path = str(sess["path"] or "/")
+            frame_count = int(sess["frame_count"] or 0)
+            total_bytes = int(sess["total_bytes"] or 0)
+            truncated = int(sess["truncated"] or 0)
+            ended_at = float(sess["ended_at"]) if sess["ended_at"] is not None else now
+
+            for f in frames:
+                if not isinstance(f, dict):
+                    continue
+                raw_payload = f.get("payload_text")
+                if not isinstance(raw_payload, str):
+                    continue
+                direction = str(f.get("direction") or "in").lower()
+                if direction not in ("in", "out"):
+                    continue
+                try:
+                    delta_ms = max(0, int(f.get("delta_ms") or 0))
+                except (TypeError, ValueError):
+                    delta_ms = 0
+                event_name = str(f.get("event_name") or "").replace("\r", "").replace("\n", "")[:128]
+                try:
+                    ts = float(f.get("ts")) if f.get("ts") is not None else now
+                except (TypeError, ValueError):
+                    ts = now
+                if ts > 1e12:  # convert JS epoch ms to seconds
+                    ts /= 1000.0
+
+                is_binary = bool(f.get("is_binary", False))
+                if is_binary:
+                    try:
+                        raw_bytes = base64.b64decode(raw_payload.encode("ascii"), validate=True)
+                    except (ValueError, binascii.Error, UnicodeEncodeError):
+                        continue
+                    payload_bytes = len(raw_bytes)
+                    if payload_bytes > MAX_WS_FRAME_BYTES:
+                        dropped_too_large += 1
+                        continue
+                    # Preserve original binary bytes untouched (never run text/JSON scrubbing on base64).
+                    scrubbed = base64.b64encode(raw_bytes).decode("ascii")
+                    is_json = False
+                else:
+                    scrubbed, is_json = scrub_ws_frame_payload(raw_payload, bool(f.get("is_json")))
+                    payload_bytes = len(scrubbed.encode("utf-8"))
+                    if payload_bytes > MAX_WS_FRAME_BYTES:
+                        dropped_too_large += 1
+                        continue
+
+                if truncated or frame_count >= MAX_WS_FRAMES_PER_SESSION or (total_bytes + payload_bytes) > MAX_WS_SESSION_BYTES:
+                    truncated = 1
+                    dropped_capped += 1
+                    break
+
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO ws_frames (
+                        session_id, seq, direction, delta_ms, event_name,
+                        is_json, is_binary, payload_text, payload_bytes, ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        frame_count,
+                        direction,
+                        delta_ms,
+                        event_name,
+                        1 if is_json else 0,
+                        1 if is_binary else 0,
+                        scrubbed,
+                        payload_bytes,
+                        ts,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    frame_count += 1
+                    total_bytes += payload_bytes
+                    inserted += 1
+                    if ts > ended_at:
+                        ended_at = ts
+
+            conn.execute(
+                """
+                UPDATE ws_sessions
+                SET frame_count = ?, total_bytes = ?, truncated = ?, ended_at = ?
+                WHERE id = ?
+                """,
+                (frame_count, total_bytes, truncated, ended_at, sid),
+            )
+
+        return {
+            "session_id": sid,
+            "host": sess_host,
+            "path": sess_path,
+            "inserted": inserted,
+            "frame_count": frame_count,
+            "total_bytes": total_bytes,
+            "truncated": bool(truncated),
+            "dropped_too_large": dropped_too_large,
+            "dropped_capped": dropped_capped,
+        }
+
+    def close_ws_session(
+        self,
+        session_id: str,
+        *,
+        close_code: int | None = None,
+        truncated: bool = False,
+        ended_at: float | None = None,
+    ) -> bool:
+        """Mark a WS/SSE session as closed (never clears truncated once set)."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        ts_end = float(ended_at) if ended_at is not None else time.time()
+        if ts_end > 1e12:
+            ts_end /= 1000.0
+        code_val: int | None = None
+        if close_code is not None:
+            try:
+                code_val = int(close_code)
+            except (TypeError, ValueError):
+                code_val = None
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE ws_sessions
+                SET close_code = COALESCE(?, close_code),
+                    truncated = CASE WHEN ? THEN 1 ELSE truncated END,
+                    ended_at = ?
+                WHERE id = ?
+                """,
+                (code_val, 1 if truncated else 0, ts_end, sid),
+            )
+            return cur.rowcount > 0
+
+    def get_ws_session(self, session_id: str) -> WSSessionRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM ws_sessions WHERE id = ?",
+                (str(session_id or "").strip(),),
+            ).fetchone()
+            return self._row_to_ws_session(row) if row else None
+
+    def list_ws_sessions(
+        self,
+        *,
+        host: str | None = None,
+        protocol: str | None = None,
+        limit: int = 100,
+    ) -> list[WSSessionRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if host:
+            esc = host.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("host LIKE ? ESCAPE '\\'")
+            params.append(f"%{esc}%")
+        if protocol:
+            clauses.append("protocol = ?")
+            params.append(protocol.lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM ws_sessions {where} ORDER BY started_at DESC, rowid DESC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_ws_session(r) for r in rows]
+
+    def get_ws_frames(
+        self,
+        session_id: str,
+        *,
+        direction: str | None = None,
+    ) -> list[WSFrameRecord]:
+        params: list[Any] = [str(session_id or "").strip()]
+        sql = "SELECT * FROM ws_frames WHERE session_id = ?"
+        if direction in ("in", "out"):
+            sql += " AND direction = ?"
+            params.append(direction)
+        sql += " ORDER BY seq ASC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_ws_frame(r) for r in rows]
+
+    @staticmethod
+    def _host_matches_target(host_raw: str, target: str) -> bool:
+        h = str(host_raw or "").strip().lower().rstrip(".")
+        h_no_port = h.split(":", 1)[0] if h.count(":") == 1 and not h.startswith("[") else h
+        return (
+            h == target
+            or h.endswith("." + target)
+            or h_no_port == target
+            or h_no_port.endswith("." + target)
+        )
+
     def prune_domain(self, domain: str) -> dict[str, int]:
-        """Delete all endpoints (and linked drift_events) matching exact domain or subdomain."""
+        """Delete all endpoints, drift_events, ws_sessions, and ws_frames matching domain or subdomain."""
         target = (domain or "").strip().lower().rstrip(".")
         if not target:
             raise ValueError("Domain khong hop le.")
@@ -753,11 +1295,8 @@ class ForgeStore:
             ids = [
                 str(r["id"])
                 for r in rows
-                if (h := str(r["host"]).strip().lower().rstrip(".")) == target
-                or h.endswith("." + target)
+                if self._host_matches_target(str(r["host"]), target)
             ]
-            if not ids:
-                return {"endpoints_deleted": 0, "drift_events_deleted": 0}
             drift_deleted = 0
             ep_deleted = 0
             chunk_size = 500
@@ -774,17 +1313,32 @@ class ForgeStore:
                     chunk,
                 )
                 ep_deleted += max(0, int(cur_ep.rowcount))
+
+            ws_rows = conn.execute("SELECT id, host FROM ws_sessions").fetchall()
+            ws_ids = [
+                str(r["id"])
+                for r in ws_rows
+                if self._host_matches_target(str(r["host"]), target)
+            ]
+            ws_sessions_deleted, ws_frames_deleted = self._delete_ws_sessions_tx(conn, ws_ids)
+
             return {
                 "endpoints_deleted": ep_deleted,
                 "drift_events_deleted": drift_deleted,
+                "ws_sessions_deleted": ws_sessions_deleted,
+                "ws_frames_deleted": ws_frames_deleted,
             }
 
     def prune_all(self) -> dict[str, int]:
-        """Delete all endpoints and drift_events while preserving meta (pairing token)."""
+        """Delete all endpoints, drift_events, ws_sessions, and ws_frames while preserving meta (pairing token)."""
         with self._connect() as conn:
             cur_drift = conn.execute("DELETE FROM drift_events")
             cur_ep = conn.execute("DELETE FROM endpoints")
+            cur_ws_frames = conn.execute("DELETE FROM ws_frames")
+            cur_ws_sessions = conn.execute("DELETE FROM ws_sessions")
             return {
                 "endpoints_deleted": max(0, int(cur_ep.rowcount)),
                 "drift_events_deleted": max(0, int(cur_drift.rowcount)),
+                "ws_sessions_deleted": max(0, int(cur_ws_sessions.rowcount)),
+                "ws_frames_deleted": max(0, int(cur_ws_frames.rowcount)),
             }

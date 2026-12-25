@@ -27,16 +27,20 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from typing import Any
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from forge_store import deserialize_S
 from sniffer_core import to_json_schema
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 DEFAULT_MOCK_HOST = "127.0.0.1"
 DEFAULT_MOCK_PORT = 8766
 DEFAULT_MOCK_SEED = 42
+DEFAULT_WS_REPLAY_PORT = 8767
+DEFAULT_SSE_MAX_DELAY = 5.0
+ZERO_DELAY_SSE_LOOP_GUARD_SEC = 0.05
 
 _HOST_LOOPBACK_RX = re.compile(
     r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$",
@@ -57,6 +61,19 @@ class MockRoute:
     param_count: int
     segment_mask: tuple[int, ...]
     normalized_path: str
+
+
+@dataclass(frozen=True)
+class MockWSSession:
+    id: str
+    host: str
+    protocol: str
+    path: str
+    url_redacted: str
+    frame_count: int
+    total_bytes: int
+    truncated: bool
+    started_at: float
 
 
 def validate_bind_host(host: str) -> str:
@@ -280,6 +297,135 @@ def load_mock_routes(
     return routes, warnings
 
 
+def load_ws_sessions_readonly(
+    db_path: str | Path,
+    *,
+    domain: str | None = None,
+) -> list[MockWSSession]:
+    """Open forge.db strictly read-only and load WS/SSE sessions (returns [] on v0.2.1 DBs)."""
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ws_sessions'"
+        ).fetchone()
+        if not tbl:
+            return []
+        rows = conn.execute(
+            """
+            SELECT id, host, protocol, path, url_redacted, frame_count,
+                   total_bytes, truncated, started_at
+            FROM ws_sessions
+            ORDER BY started_at DESC, rowid DESC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    sessions: list[MockWSSession] = []
+    dom_filter = domain.strip() if domain else None
+    for row in rows:
+        host = str(row["host"]).lower()
+        if dom_filter and not _host_matches_domain(host, dom_filter):
+            continue
+        sessions.append(
+            MockWSSession(
+                id=str(row["id"]),
+                host=host,
+                protocol=str(row["protocol"]),
+                path=str(row["path"]),
+                url_redacted=str(row["url_redacted"]),
+                frame_count=int(row["frame_count"] or 0),
+                total_bytes=int(row["total_bytes"] or 0),
+                truncated=bool(row["truncated"]),
+                started_at=float(row["started_at"]),
+            )
+        )
+    return sessions
+
+
+def load_sse_session_frames_readonly(
+    db_path: str | Path,
+    session_id: str,
+    *,
+    domain: str | None = None,
+) -> tuple[MockWSSession | None, list[dict[str, Any]]]:
+    """Load a session and its inbound frames into RAM, closing `?mode=ro` immediately."""
+    path = Path(db_path)
+    if not path.is_file():
+        return None, []
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tbl_s = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ws_sessions'"
+        ).fetchone()
+        tbl_f = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ws_frames'"
+        ).fetchone()
+        if not tbl_s or not tbl_f:
+            return None, []
+        row = conn.execute(
+            """
+            SELECT id, host, protocol, path, url_redacted, frame_count,
+                   total_bytes, truncated, started_at
+            FROM ws_sessions
+            WHERE id = ?
+            """,
+            (session_id.strip(),),
+        ).fetchone()
+        if row is None:
+            return None, []
+        host = str(row["host"]).lower()
+        if domain and not _host_matches_domain(host, domain.strip()):
+            return None, []
+        sess = MockWSSession(
+            id=str(row["id"]),
+            host=host,
+            protocol=str(row["protocol"]),
+            path=str(row["path"]),
+            url_redacted=str(row["url_redacted"]),
+            frame_count=int(row["frame_count"] or 0),
+            total_bytes=int(row["total_bytes"] or 0),
+            truncated=bool(row["truncated"]),
+            started_at=float(row["started_at"]),
+        )
+        frame_rows = conn.execute(
+            """
+            SELECT seq, delta_ms, event_name, payload_text
+            FROM ws_frames
+            WHERE session_id = ? AND direction = 'in'
+            ORDER BY seq ASC
+            """,
+            (sess.id,),
+        ).fetchall()
+        frames = [
+            {
+                "seq": int(fr["seq"]),
+                "delta_ms": max(0, int(fr["delta_ms"] or 0)),
+                "event_name": str(fr["event_name"] or ""),
+                "payload_text": str(fr["payload_text"]),
+            }
+            for fr in frame_rows
+        ]
+        return sess, frames
+    finally:
+        conn.close()
+
+
+def _format_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n / (1024 * 1024):.2f} MiB"
+
+
 def make_request_rng(seed: int | str, method: str, path_template: str) -> random.Random:
     """Create an order-independent RNG seeded via SHA-256 (never built-in hash())."""
     key = f"{seed}|{method.upper()}|{path_template}".encode("utf-8")
@@ -500,17 +646,23 @@ def _render_index_html(
     *,
     seed: int,
     active_domain: str | None = None,
+    ws_sessions: list[MockWSSession] | None = None,
 ) -> str:
-    """Render a minimal dark-themed HTML catalog of loaded mock routes (XSS-safe, 0 JS)."""
+    """Render a minimal dark-themed HTML catalog of loaded mock routes & WS/SSE sessions (XSS-safe, 0 JS)."""
+    all_ws = list(ws_sessions or [])
     site_counts: dict[str, int] = defaultdict(int)
     for route in routes:
         site_counts[_site_key(route.domain)] += 1
+    for sess in all_ws:
+        site_counts[_site_key(sess.host)] += 1
 
     active = (active_domain or "").strip().lower().rstrip(".") or None
     if active:
         visible_routes = [r for r in routes if _host_matches_domain(r.domain, active)]
+        visible_ws = [s for s in all_ws if _host_matches_domain(s.host, active)]
     else:
         visible_routes = list(routes)
+        visible_ws = list(all_ws)
 
     grouped: dict[str, list[MockRoute]] = defaultdict(list)
     for route in visible_routes:
@@ -566,8 +718,43 @@ def _render_index_html(
     else:
         body_sections = '<p class="empty">Chua co route nao.</p>'
 
+    # Use <h3> (not <h2>) so REST domain card heading hierarchy stays intact.
+    ws_section_html = ""
+    if visible_ws:
+        ws_items: list[str] = []
+        for sess in visible_ws:
+            proto_esc = html.escape(sess.protocol.upper(), quote=True)
+            proto_cls = "m-sse" if sess.protocol == "sse" else "m-ws"
+            host_esc = html.escape(sess.host, quote=True)
+            path_esc = html.escape(sess.path, quote=True)
+            sid_esc = html.escape(sess.id, quote=True)
+            sid_q = quote(sess.id, safe="")
+            frames_esc = html.escape(str(sess.frame_count), quote=True)
+            size_esc = html.escape(_format_bytes(sess.total_bytes), quote=True)
+            trunc_html = ' <span class="code trunc">truncated</span>' if sess.truncated else ""
+            if sess.protocol == "sse":
+                replay_href = html.escape(f"/__mock/sse/{sid_q}", quote=True)
+                replay_html = f'<a href="{replay_href}">/__mock/sse/{sid_esc}</a>'
+            else:
+                ws_url_esc = html.escape(f"ws://127.0.0.1:{DEFAULT_WS_REPLAY_PORT}/session/{sid_q}", quote=True)
+                replay_html = f'<span class="code">{ws_url_esc}</span>'
+            cli_hint_esc = html.escape(f"python cli.py replay-ws --session {sess.id}", quote=True)
+            ws_items.append(
+                f'<li><span class="badge {proto_cls}">{proto_esc}</span> '
+                f'<span>{host_esc}{path_esc}</span> '
+                f'<span class="code">{frames_esc} frames, {size_esc}</span>{trunc_html} '
+                f'<div class="ws-meta">{replay_html} | <span class="code">{cli_hint_esc}</span></div></li>'
+            )
+        ws_count_esc = html.escape(str(len(visible_ws)), quote=True)
+        ws_section_html = (
+            '<section class="card ws-card">'
+            f"<h3>WebSocket &amp; SSE Sessions ({ws_count_esc})</h3>"
+            f'<ul>{"".join(ws_items)}</ul></section>\n'
+        )
+
     seed_esc = html.escape(str(seed), quote=True)
     visible_count_esc = html.escape(str(len(visible_routes)), quote=True)
+    ws_meta_part = f" | {html.escape(str(len(visible_ws)), quote=True)} ws/sse sessions" if visible_ws else ""
     return (
         "<!doctype html>\n"
         '<html lang="vi">\n<head>\n<meta charset="utf-8">\n'
@@ -579,6 +766,7 @@ def _render_index_html(
         "main{max-width:920px;margin:0 auto}\n"
         "h1{margin:0 0 8px;font-size:20px;color:#f0f6fc}\n"
         "h2{margin:0 0 10px;font-size:15px;color:#58a6ff}\n"
+        "h3{margin:0 0 10px;font-size:15px;color:#d2a8ff}\n"
         ".meta{margin:0 0 14px;color:#8b949e}\n"
         ".meta a{color:#79c0ff;text-decoration:none;margin-right:12px}\n"
         ".meta a:hover{text-decoration:underline}\n"
@@ -601,13 +789,19 @@ def _render_index_html(
         "border-radius:4px;font-size:12px;font-weight:600;margin-right:8px}\n"
         ".m-get{background:#1f6feb33;color:#79c0ff;border:1px solid #1f6feb66}\n"
         ".m-other{background:#d2992233;color:#e3b341;border:1px solid #d2992266}\n"
+        ".m-ws{background:#8957e533;color:#d2a8ff;border:1px solid #8957e566}\n"
+        ".m-sse{background:#23863633;color:#7ee787;border:1px solid #23863666}\n"
         ".code{color:#8b949e;font-size:12px;margin-left:6px}\n"
+        ".ws-meta{margin:2px 0 2px 66px}\n"
+        ".trunc{color:#f85149}\n"
         "</style>\n</head>\n<body>\n<main>\n"
         f"<h1>ghost-forge Auto-Mock Server (v{VERSION})</h1>\n"
-        f'<p class="meta">{visible_count_esc} routes | seed={seed_esc} | '
+        f'<p class="meta">{visible_count_esc} routes{ws_meta_part} | seed={seed_esc} | '
         '<a href="/__mock/routes">/__mock/routes</a>'
+        '<a href="/__mock/ws-sessions">/__mock/ws-sessions</a>'
         '<a href="/__mock/health">/__mock/health</a></p>\n'
         f"{filter_bar}"
+        f"{ws_section_html}"
         f"{body_sections}\n"
         "</main>\n</body>\n</html>\n"
     )
@@ -632,6 +826,11 @@ class MockHTTPServer(http.server.ThreadingHTTPServer):
         self.seed = seed
         self.db_path = Path(db_path) if db_path is not None else None
         self.domain = domain
+        self.ws_sessions: list[MockWSSession] = (
+            load_ws_sessions_readonly(self.db_path, domain=self.domain)
+            if self.db_path is not None
+            else []
+        )
         self._reload_lock = threading.Lock()
         self._db_sig = _db_signature(self.db_path) if self.db_path is not None else None
         self.bind_host = server_address[0]
@@ -639,7 +838,7 @@ class MockHTTPServer(http.server.ThreadingHTTPServer):
         self.actual_port = int(self.server_address[1])
 
     def _maybe_reload(self) -> bool:
-        """Reload routes from SQLite (read-only) if db or db-wal signature changed."""
+        """Reload routes and WS/SSE sessions from SQLite (read-only) if db or db-wal signature changed."""
         if self.db_path is None:
             return False
         sig = _db_signature(self.db_path)
@@ -648,6 +847,10 @@ class MockHTTPServer(http.server.ThreadingHTTPServer):
                 return False
             try:
                 new_routes, new_warnings = load_mock_routes(
+                    self.db_path,
+                    domain=self.domain,
+                )
+                new_ws_sessions = load_ws_sessions_readonly(
                     self.db_path,
                     domain=self.domain,
                 )
@@ -661,12 +864,17 @@ class MockHTTPServer(http.server.ThreadingHTTPServer):
                 return False
             self.routes = new_routes
             self.warnings = new_warnings
+            self.ws_sessions = new_ws_sessions
             self._db_sig = sig
             return True
 
     def get_routes(self) -> list[MockRoute]:
         with self._reload_lock:
             return list(self.routes)
+
+    def get_ws_sessions(self) -> list[MockWSSession]:
+        with self._reload_lock:
+            return list(self.ws_sessions)
 
     def match_route(
         self,
@@ -795,12 +1003,15 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
         head_only = method == "HEAD"
         effective_method = "GET" if head_only else method
 
+        ws_sessions = self.server.get_ws_sessions()
+
         if effective_method == "GET" and req_path == "/__mock/health":
             self._send_json(
                 http.HTTPStatus.OK,
                 {
                     "status": "ok",
                     "routes_loaded": len(routes),
+                    "ws_sessions_loaded": len(ws_sessions),
                     "seed": self.server.seed,
                     "host": self.server.bind_host,
                     "port": self.server.actual_port,
@@ -808,6 +1019,115 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
                 cors_headers=cors,
                 head_only=head_only,
             )
+            return
+
+        if effective_method == "GET" and req_path == "/__mock/ws-sessions":
+            self._send_json(
+                http.HTTPStatus.OK,
+                {
+                    "count": len(ws_sessions),
+                    "sessions": [
+                        {
+                            "id": s.id,
+                            "host": s.host,
+                            "protocol": s.protocol,
+                            "path": s.path,
+                            "url_redacted": s.url_redacted,
+                            "frame_count": s.frame_count,
+                            "total_bytes": s.total_bytes,
+                            "truncated": s.truncated,
+                            "started_at": s.started_at,
+                            "replay_url": (
+                                f"/__mock/sse/{quote(s.id, safe='')}"
+                                if s.protocol == "sse"
+                                else f"ws://127.0.0.1:{DEFAULT_WS_REPLAY_PORT}/session/{quote(s.id, safe='')}"
+                            ),
+                        }
+                        for s in ws_sessions
+                    ],
+                },
+                cors_headers=cors,
+                head_only=head_only,
+            )
+            return
+
+        if effective_method == "GET" and req_path.startswith("/__mock/sse/"):
+            session_id = unquote(req_path[len("/__mock/sse/"):].strip("/"))
+            if not session_id or self.server.db_path is None:
+                self._send_json(
+                    http.HTTPStatus.NOT_FOUND,
+                    {"error": "Not Found", "message": "SSE session khong ton tai."},
+                    cors_headers=cors,
+                    head_only=head_only,
+                )
+                return
+            q = parse_qs(parsed_url.query)
+            speed = 1.0
+            if q.get("speed"):
+                try:
+                    sv = float(q["speed"][0])
+                    if sv > 0 and sv != float("inf"):
+                        speed = sv
+                except ValueError:
+                    pass
+            loop_flag = False
+            if q.get("loop"):
+                loop_flag = q["loop"][0].strip().lower() in ("1", "true", "yes", "on")
+            max_delay = DEFAULT_SSE_MAX_DELAY
+            if q.get("max_delay"):
+                try:
+                    mv = float(q["max_delay"][0])
+                    if mv == mv and mv != float("inf") and mv != float("-inf"):
+                        max_delay = mv
+                except ValueError:
+                    pass
+            sess, frames = load_sse_session_frames_readonly(
+                self.server.db_path,
+                session_id,
+                domain=self.server.domain,
+            )
+            if sess is None:
+                self._send_json(
+                    http.HTTPStatus.NOT_FOUND,
+                    {"error": "Not Found", "session_id": session_id},
+                    cors_headers=cors,
+                    head_only=head_only,
+                )
+                return
+            self.send_response(http.HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            for k, v in cors.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.close_connection = True
+            if head_only:
+                return
+            all_zero = all(f["delta_ms"] <= 0 for f in frames)
+            try:
+                while True:
+                    for fr in frames:
+                        wait_sec = (fr["delta_ms"] / 1000.0) / speed
+                        if max_delay > 0:
+                            wait_sec = min(wait_sec, max_delay)
+                        if wait_sec > 0:
+                            time.sleep(wait_sec)
+                        chunks: list[str] = []
+                        ev_name = str(fr.get("event_name") or "").replace("\r", "").replace("\n", "")
+                        if ev_name and ev_name != "message":
+                            chunks.append(f"event: {ev_name}\n")
+                        for line in str(fr["payload_text"]).splitlines() or [""]:
+                            chunks.append(f"data: {line}\n")
+                        chunks.append("\n")
+                        self.wfile.write("".join(chunks).encode("utf-8"))
+                        self.wfile.flush()
+                    if not loop_flag or not frames:
+                        break
+                    if all_zero:
+                        time.sleep(ZERO_DELAY_SSE_LOOP_GUARD_SEC)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             return
 
         if effective_method == "GET" and req_path == "/__mock/routes":
@@ -841,6 +1161,7 @@ class _MockRequestHandler(http.server.BaseHTTPRequestHandler):
                         routes,
                         seed=self.server.seed,
                         active_domain=active_domain,
+                        ws_sessions=ws_sessions,
                     )
                     self._send_html(
                         http.HTTPStatus.OK,

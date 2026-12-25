@@ -9,9 +9,10 @@ const DROP_REASON_LABELS = [
   ['ignored_noise', 'nhiễu/tracker'],
   ['too_large', 'quá lớn'],
   ['bridge_offline', 'bridge offline'],
+  ['ws_capped', 'WS chạm trần'],
   ['other_dropped', 'khác'],
 ];
-const EMPTY_STATS = { captured: 0, cross_site: 0, non_json: 0, ignored_noise: 0, too_large: 0, bridge_offline: 0, other_dropped: 0 };
+const EMPTY_STATS = { captured: 0, cross_site: 0, non_json: 0, ignored_noise: 0, too_large: 0, bridge_offline: 0, ws_capped: 0, ws_sessions: 0, ws_frames: 0, other_dropped: 0 };
 const patternOf = (origin) => { const u = new URL(origin); return u.protocol + '//' + u.hostname + '/*'; };
 const isLoopbackWs = (s) => { try { const u = new URL(s); return u.protocol === 'ws:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'); } catch (_) { return false; } };
 const say = (t) => { $('msg').textContent = t || ''; };
@@ -137,9 +138,12 @@ async function load() {
 
   const statsEl = $('stats');
   const statsSummary = $('statsSummary');
+  const statsWs = $('statsWs');
   const statsReasons = $('statsReasons');
   if (state.origin && state.tab && state.tab.id != null) {
     const captured = stats.captured | 0;
+    const wsSessions = stats.ws_sessions | 0;
+    const wsFrames = stats.ws_frames | 0;
     const reasonParts = [];
     let totalDropped = 0;
     for (const [key, label] of DROP_REASON_LABELS) {
@@ -151,6 +155,13 @@ async function load() {
     }
     statsEl.hidden = false;
     statsSummary.textContent = 'Đã bắt: ' + captured + ' gói | Đã bỏ: ' + totalDropped + ' gói';
+    if (wsSessions > 0 || wsFrames > 0) {
+      statsWs.hidden = false;
+      statsWs.textContent = 'WS/SSE: ' + wsSessions + ' phiên (' + wsFrames + ' frames)';
+    } else {
+      statsWs.hidden = true;
+      statsWs.textContent = '';
+    }
     if (totalDropped > 0) {
       statsReasons.hidden = false;
       statsReasons.textContent = 'Lý do bỏ: ' + reasonParts.join(', ');
@@ -161,6 +172,8 @@ async function load() {
   } else {
     statsEl.hidden = true;
     statsSummary.textContent = '';
+    statsWs.hidden = true;
+    statsWs.textContent = '';
     statsReasons.hidden = true;
     statsReasons.textContent = '';
   }

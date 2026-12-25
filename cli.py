@@ -5,6 +5,7 @@ Commands:
   python cli.py export --target opentabs [--db forge.db] [--host domain] [--out ./export]
   python cli.py serve [--db forge.db] [--host 127.0.0.1] [--port 8765] [--rate-limit 1.5]
   python cli.py mock [--db forge.db] [--port 8766] [--seed 42] [--domain <host>]
+  python cli.py replay-ws [--db forge.db] [--port 8767] [--speed 1.0] [--loop] [--max-delay 5.0] [--domain <host>] [--session <id>] [--list]
   python cli.py stop [--port 8765]
   python cli.py install-shortcut [--desktop-only | --startmenu-only] [--port 8765] [--idle-timeout 1800]
   python cli.py uninstall-shortcut
@@ -42,8 +43,16 @@ from ws_bridge import (
     run_standalone_bridge,
     signal_bridge_stop,
 )
+from ws_replay import (
+    DEFAULT_MAX_DELAY,
+    DEFAULT_REPLAY_HOST,
+    DEFAULT_REPLAY_PORT,
+    DEFAULT_REPLAY_SPEED,
+    load_ws_sessions_readonly,
+    run_ws_replay_server,
+)
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
@@ -141,6 +150,27 @@ def cmd_mock(args: argparse.Namespace) -> int:
             port=args.port,
             seed=args.seed,
             domain=args.domain,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Loi: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_replay_ws(args: argparse.Namespace) -> int:
+    try:
+        if args.list:
+            sessions = load_ws_sessions_readonly(args.db, domain=args.domain)
+            print(json.dumps({"count": len(sessions), "sessions": sessions}, ensure_ascii=False, indent=2))
+            return 0
+        return run_ws_replay_server(
+            args.db,
+            host=args.host,
+            port=args.port,
+            speed=args.speed,
+            loop=args.loop,
+            max_delay=args.max_delay,
+            domain=args.domain,
+            default_session=args.session,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"Loi: {exc}", file=sys.stderr)
@@ -247,14 +277,18 @@ def cmd_prune(args: argparse.Namespace) -> int:
             return 1
         print(
             f"Da xoa {res['endpoints_deleted']} endpoint "
-            f"(va {res['drift_events_deleted']} drift_events) cho domain '{args.domain}'."
+            f"(va {res['drift_events_deleted']} drift_events, "
+            f"{res.get('ws_sessions_deleted', 0)} ws_sessions, "
+            f"{res.get('ws_frames_deleted', 0)} ws_frames) cho domain '{args.domain}'."
         )
         return 0
 
     res = store.prune_all()
     print(
         f"Da xoa sach toan bo {res['endpoints_deleted']} endpoint "
-        f"(va {res['drift_events_deleted']} drift_events) trong '{args.db}'."
+        f"(va {res['drift_events_deleted']} drift_events, "
+        f"{res.get('ws_sessions_deleted', 0)} ws_sessions, "
+        f"{res.get('ws_frames_deleted', 0)} ws_frames) trong '{args.db}'."
     )
     return 0
 
@@ -356,8 +390,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_mock.add_argument("--host", default=DEFAULT_MOCK_HOST, help="Loopback bind host (default: 127.0.0.1).")
     p_mock.add_argument("--port", type=int, default=DEFAULT_MOCK_PORT, help="HTTP port (default: 8766).")
     p_mock.add_argument("--seed", type=int, default=DEFAULT_MOCK_SEED, help="Deterministic mock seed (default: 42).")
-    p_mock.add_argument("--domain", default=None, help="Optional domain filter (exact host match).")
+    p_mock.add_argument("--domain", default=None, help="Optional domain filter (matches exact host and *.<domain>).")
     p_mock.set_defaults(func=cmd_mock)
+
+    # 3b2) replay-ws
+    p_rws = sub.add_parser(
+        "replay-ws",
+        help="Replay recorded WebSocket/SSE time-series frames from forge.db (read-only ?mode=ro).",
+    )
+    p_rws.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite DB path (default: forge.db).")
+    p_rws.add_argument("--host", default=DEFAULT_REPLAY_HOST, help="Loopback bind host (default: 127.0.0.1).")
+    p_rws.add_argument("--port", type=int, default=DEFAULT_REPLAY_PORT, help="WebSocket replay port (default: 8767).")
+    p_rws.add_argument("--speed", type=float, default=DEFAULT_REPLAY_SPEED, help="Replay speed multiplier > 0 (default: 1.0).")
+    p_rws.add_argument("--loop", action="store_true", help="Loop session frames continuously until client disconnects.")
+    p_rws.add_argument(
+        "--max-delay",
+        type=float,
+        default=DEFAULT_MAX_DELAY,
+        help="Max per-frame sleep in seconds (default: 5.0; <= 0 for unlimited).",
+    )
+    p_rws.add_argument("--domain", default=None, help="Optional domain filter (matches exact host and *.<domain>).")
+    p_rws.add_argument("--session", default=None, help="Default session_id to replay when connecting to '/'.")
+    p_rws.add_argument("--list", action="store_true", help="List recorded WS/SSE sessions as JSON and exit.")
+    p_rws.set_defaults(func=cmd_replay_ws)
 
     # 3c) stop
     p_stop = sub.add_parser(

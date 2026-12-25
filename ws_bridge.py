@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from forge_store import (
     ForgeStore,
+    is_host_blocked,
     is_sensitive_host,
     make_endpoint_id,
     mask_sample_path,
@@ -48,7 +49,7 @@ from forge_store import (
     strip_sensitive_headers,
     strip_sensitive_query,
 )
-from har_loader import is_static_or_analytics
+from har_loader import ANALYTICS_DOMAINS, ANALYTICS_HOST_PREFIXES, is_static_or_analytics
 from sniffer_core import (
     S,
     drift_score,
@@ -619,6 +620,7 @@ class WSBridge:
                     await self._dispatch_message(websocket, msg)
                 except Exception as exc:
                     log.warning("Dropped malformed WS message: %s", exc)
+                    _safe_stderr_print(f"[WSBridge] WARN - Dropped WS message ({type(exc).__name__})")
         finally:
             self._clients.discard(websocket)
             # Fail any in-flight replay RPCs bound to this disconnected socket immediately
@@ -659,6 +661,59 @@ class WSBridge:
                 log.info(cap_msg)
                 _safe_stderr_print(cap_msg)
                 await websocket.send(json.dumps({"type": "CAPTURED_ACK", **result}))
+            return
+
+        if mtype == "WS_SESSION_OPEN":
+            self.touch_activity()
+            sid = str(msg.get("session_id") or "").strip()
+            result = self.ingest_ws_open(msg)
+            if result:
+                open_msg = (
+                    f"[WSBridge] WS_SESSION OPEN - {result['protocol'].upper()} "
+                    f"{result['host']}{result['path']} (session={result['session_id']})"
+                )
+                log.info(open_msg)
+                _safe_stderr_print(open_msg)
+                await websocket.send(json.dumps({"type": "WS_ACK", "event": "open", "accepted": True, **result}))
+            else:
+                drop_msg = f"[WSBridge] WS_SESSION DROP - open rejected (session={sid})"
+                log.warning(drop_msg)
+                _safe_stderr_print(drop_msg)
+                await websocket.send(json.dumps({"type": "WS_ACK", "event": "open", "accepted": False, "session_id": sid, "reason": "rejected"}))
+            return
+
+        if mtype == "WS_FRAMES":
+            self.touch_activity()
+            sid = str(msg.get("session_id") or "").strip()
+            result = self.ingest_ws_frames(msg)
+            if result:
+                if result.get("inserted", 0) > 0:
+                    frm_msg = (
+                        f"[WSBridge] WS_SESSION FRAMES - {result.get('host', '')}{result.get('path', '')} "
+                        f"+{result['inserted']} frames (total={result['frame_count']}, "
+                        f"truncated={result['truncated']}, session={result['session_id']})"
+                    )
+                    log.info(frm_msg)
+                    _safe_stderr_print(frm_msg)
+                await websocket.send(json.dumps({"type": "WS_ACK", "event": "frames", "accepted": True, **result}))
+            else:
+                drop_msg = f"[WSBridge] WS_SESSION DROP - frames rejected (session={sid})"
+                log.warning(drop_msg)
+                _safe_stderr_print(drop_msg)
+                await websocket.send(json.dumps({"type": "WS_ACK", "event": "frames", "accepted": False, "session_id": sid, "reason": "rejected"}))
+            return
+
+        if mtype == "WS_SESSION_CLOSE":
+            self.touch_activity()
+            result = self.ingest_ws_close(msg)
+            if result:
+                cls_msg = (
+                    f"[WSBridge] WS_SESSION CLOSE - session={result['session_id']} "
+                    f"(code={result.get('close_code')}, truncated={result['truncated']})"
+                )
+                log.info(cls_msg)
+                _safe_stderr_print(cls_msg)
+                await websocket.send(json.dumps({"type": "WS_ACK", "event": "close", "accepted": True, **result}))
             return
 
     def _resolve_template(self, host: str, method: str, clean_path: str, gql_op_name: str | None) -> str:
@@ -712,7 +767,8 @@ class WSBridge:
         )
         parsed_origin = urlparse(origin)
         host = (parsed_origin.netloc or urlparse(url).netloc).lower()
-        if not host or is_sensitive_host(host):
+        user_unlocked = msg.get("user_unlocked") is True
+        if not host or is_host_blocked(host, user_unlocked=user_unlocked):
             return None
         clean_path = clean_path or "/"
 
@@ -802,6 +858,128 @@ class WSBridge:
             "violations": violations_list,
         }
 
+    @staticmethod
+    def _is_analytics_host(hostname: str) -> bool:
+        h = (hostname or "").strip().lower().rstrip(".")
+        if not h:
+            return True
+        if any(h.startswith(pref) for pref in ANALYTICS_HOST_PREFIXES):
+            return True
+        for bad in ANALYTICS_DOMAINS:
+            if h == bad or h.endswith("." + bad):
+                return True
+        return False
+
+    def _validate_ws_meta(self, msg: dict[str, Any]) -> tuple[str, str, str, str, str, bool] | None:
+        """Validate & normalize WS/SSE metadata. Returns (session_id, host, protocol, url, path, user_unlocked) or None."""
+        sid = str(msg.get("session_id") or "").strip()
+        url = str(msg.get("url") or "").strip()
+        if not sid or not url:
+            return None
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("ws", "wss", "http", "https") or not parsed.netloc:
+            return None
+        user_unlocked = msg.get("user_unlocked") is True
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname or is_host_blocked(hostname, user_unlocked=user_unlocked) or self._is_analytics_host(hostname):
+            return None
+        host = parsed.netloc.lower()
+        if is_host_blocked(host, user_unlocked=user_unlocked):
+            return None
+        raw_proto = str(msg.get("protocol") or "").strip().lower()
+        if raw_proto == "sse":
+            protocol = "sse"
+        elif scheme == "wss":
+            protocol = "wss"
+        else:
+            protocol = "ws"
+        path = parsed.path or "/"
+        return sid, host, protocol, url, path, user_unlocked
+
+    def ingest_ws_open(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Persist a new WS/SSE session (defense-in-depth host & URL redaction)."""
+        self.touch_activity()
+        meta = self._validate_ws_meta(msg)
+        if meta is None:
+            return None
+        sid, host, protocol, url, path, user_unlocked = meta
+        started_at = msg.get("started_at")
+        ts_start: float | None = None
+        if started_at is not None:
+            try:
+                ts_start = float(started_at)
+                if ts_start > 1e12:
+                    ts_start /= 1000.0
+            except (TypeError, ValueError):
+                ts_start = None
+        rec = self.store.open_ws_session(
+            session_id=sid,
+            host=host,
+            protocol=protocol,
+            url=url,
+            path=path,
+            subprotocol=str(msg.get("subprotocol") or ""),
+            started_at=ts_start,
+            user_unlocked=user_unlocked,
+        )
+        return {
+            "session_id": rec.id,
+            "host": rec.host,
+            "protocol": rec.protocol,
+            "path": rec.path,
+        }
+
+    def ingest_ws_frames(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Persist a batch of WS/SSE text/JSON/binary frames with hard caps and scrubbing."""
+        self.touch_activity()
+        sid = str(msg.get("session_id") or "").strip()
+        raw_frames = msg.get("frames")
+        if not sid or not isinstance(raw_frames, list) or not raw_frames:
+            return None
+        fallback_meta: dict[str, Any] | None = None
+        if msg.get("url"):
+            meta = self._validate_ws_meta(msg)
+            if meta is None:
+                return None
+            _sid, host, protocol, url, path, user_unlocked = meta
+            fallback_meta = {
+                "host": host,
+                "protocol": protocol,
+                "url": url,
+                "path": path,
+                "subprotocol": str(msg.get("subprotocol") or ""),
+                "started_at": msg.get("started_at"),
+                "user_unlocked": user_unlocked,
+            }
+        # Never allow ingesting frames for an unknown session without validated metadata
+        if fallback_meta is None and self.store.get_ws_session(sid) is None:
+            return None
+        return self.store.append_ws_frames(sid, raw_frames, fallback_meta=fallback_meta)
+
+    def ingest_ws_close(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Mark an existing WS/SSE session closed."""
+        self.touch_activity()
+        sid = str(msg.get("session_id") or "").strip()
+        if not sid:
+            return None
+        close_code = msg.get("close_code")
+        truncated = bool(msg.get("truncated", False))
+        ended_at = msg.get("ended_at")
+        ok = self.store.close_ws_session(
+            sid,
+            close_code=close_code,
+            truncated=truncated,
+            ended_at=ended_at,
+        )
+        if not ok:
+            return None
+        return {
+            "session_id": sid,
+            "close_code": close_code,
+            "truncated": truncated,
+        }
+
     async def execute_fetch(
         self,
         *,
@@ -875,8 +1053,9 @@ class WSBridge:
             ) from exc
         self.last_activity_ts = time.monotonic()
         msg = (
-            f"[WSBridge] Listening on ws://{self.host}:{self.actual_port} "
-            "(Origin: chrome-extension://*, run 'python cli.py token' to view pairing token)"
+            f"[WSBridge] v0.3.0 Listening on ws://{self.host}:{self.actual_port} "
+            f"(db={self.store.db_path.resolve()}, Origin: chrome-extension://*, "
+            "run 'python cli.py token' to view pairing token)"
         )
         log.info(msg)
         _safe_stderr_print(msg)

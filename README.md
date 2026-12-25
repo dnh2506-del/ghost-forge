@@ -1,4 +1,4 @@
-# ghost-forge `v0.2.1`
+# ghost-forge `v0.3.0`
 
 Deterministic browser API compiler, offline Auto-Mock Server, 1-Click background Bridge shortcut, schema drift guard, OpenTabs plugin exporter, and local live-replay MCP bridge.
 
@@ -9,6 +9,12 @@ Deterministic browser API compiler, offline Auto-Mock Server, 1-Click background
 2. **OpenTabs TypeScript + Zod plugins** (packages for the [OpenTabs](https://opentabs.dev) browser-plugin ecosystem) ready to build and load without writing schemas by hand.
 
 Zero LLM tokens are spent on API discovery, path templating, schema inference, or drift detection. Everything runs locally and deterministically in Python + SQLite.
+
+## What's New in `v0.3.0`
+
+- **WebSocket & SSE Time-Series Capture (`extension/page_hook.js`, `content.js`, `background.js`, `popup.html`, `popup.js`, `ws_bridge.py`, `forge_store.py`)**: Hooks `window.WebSocket` (`in`/`out`) and `window.EventSource` (`in`, including named events) using `Proxy` + safe `try/catch` wrappers so native browser exceptions are preserved. Skips binary frames and loopback targets, redacts sensitive URL query parameters and JSON/text payloads, records monotonic `delta_ms`, batches IPC flushes, and enforces hard caps (`64 KiB/frame`, `500 frames/session`, `2 MiB/session`, `20 sessions/host` ring-buffer) while updating per-tab Popup counters.
+- **Offline Time-Series Replay (`ws_replay.py`, `cli.py replay-ws`, `mock_server.py`)**: Replays recorded WS sessions on loopback `ws://127.0.0.1:8767` using `asyncio` + `websockets` (0 new dependencies) with `--speed`, `--loop`, `--max-delay` (default `5.0s`, `<= 0` unlimited), `--domain`, `--session`, and `--list`. Loads all frames into RAM and immediately closes the `?mode=ro` SQLite connection before sleeping so concurrent writes never block. `mock_server.py` displays WS/SSE sessions on `GET /`, hot-reloads via WAL signature, exposes `/__mock/ws-sessions`, and serves stdlib SSE replay at `/__mock/sse/<session_id>`.
+- **Backward-Compatible Schema & Clean Prune (`forge_store.py`, `cli.py prune`)**: Adds `ws_sessions` and `ws_frames` tables without touching existing REST data; `prune --domain` and `prune --all --yes` remove matching WS/SSE sessions and frames cleanly with zero orphan rows.
 
 ## What's New in `v0.2.1`
 
@@ -124,7 +130,19 @@ python cli.py mock [--db forge.db] [--port 8766] [--seed 42] [--domain <host>]
 - Seed is computed per `(seed, method, path_template)` with SHA-256 so responses are deterministic regardless of call order or `PYTHONHASHSEED`.
 - Security: binds strictly to `127.0.0.1`, rejects non-loopback `Host` headers (`403 Forbidden`), and allows CORS only for `http://localhost:*` and `http://127.0.0.1:*`.
 
-### 6. 1-Click Background Bridge Shortcut (Windows)
+### 6. Time-Series WebSocket & SSE Replay (Offline)
+
+Replay recorded WebSocket sessions by original `delta_ms` timing on a dedicated loopback port (`127.0.0.1:8767`, read-only `?mode=ro`, 0 new dependencies):
+
+```bash
+python cli.py replay-ws --list [--db forge.db] [--domain <host>]
+python cli.py replay-ws [--db forge.db] [--port 8767] [--speed 1.0] [--loop] [--max-delay 5.0] [--domain <host>] [--session <id>]
+```
+
+- Connect to `ws://127.0.0.1:8767/session/<session_id>` (or `/<original_path>` or `/`). Per-connection query overrides: `?speed=2.0&loop=1&max_delay=5.0`.
+- Captured SSE sessions can also be replayed directly from `mock_server.py` at `http://127.0.0.1:8766/__mock/sse/<session_id>?speed=1.0&loop=0`.
+
+### 7. 1-Click Background Bridge Shortcut (Windows)
 
 Launch the standalone WebSocket Bridge silently via `pythonw.exe` (no console window, Win32 64-bit singleton Mutex, rotating `bridge.log` with secret redaction, and idle auto-exit after `1800s` without real `CAPTURED_API` / `REPLAY_FETCH` / `REPLAY_RESULT` traffic - `PING`/`PONG` does not reset idle):
 
@@ -150,12 +168,13 @@ python cli.py stop [--port 8765]
 - `forge_store.py`: SQLite persistence (`forge.db`), sensitive host/key/header scrubbing, and lossless `S` / `DriftMonitor` serialization.
 - `har_loader.py`: `.har` ingestion and static/tracking/secret filtering.
 - `ws_bridge.py`: Loopback WebSocket bridge (`AUTH`, `PING`/`PONG`, `CAPTURED_API`, `REPLAY_FETCH`, `REPLAY_RESULT`), Win32 64-bit singleton lock, Named Event `stop`, rotating redacted `bridge.log`, `pythonw` safety, and idle auto-exit.
-- `mock_server.py`: 100% stdlib offline Auto-Mock HTTP server (`mode=ro` SQLite reader + deterministic Draft-7 mock generator).
+- `mock_server.py`: 100% stdlib offline Auto-Mock HTTP server (`mode=ro` SQLite reader + deterministic Draft-7 mock generator + WS/SSE index & stdlib SSE replay).
+- `ws_replay.py`: Loopback-only `asyncio` + `websockets` Time-Series WebSocket Replay server (`?mode=ro`, `--speed`, `--loop`, `--max-delay`, `--list`).
 - `shortcut_win.py`: 100% stdlib Windows `.lnk` shortcut manager (`pythonw.exe`, COM `SpecialFolders`).
-- `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server (`v0.2.1`).
+- `mcp_server.py`: Zero-dependency MCP JSON-RPC 2.0 stdio server (`v0.3.0`).
 - `opentabs_exporter.py`: OpenTabs TypeScript + Zod plugin generator.
-- `cli.py`: Unified CLI (`compile`, `export`, `serve`, `mock`, `stop`, `install-shortcut`, `uninstall-shortcut`, `shortcut-status`, `token`, `reset-schema`, `--version`).
-- `tests/`: Offline `unittest` / `pytest`-compatible test suite (`test_mock_server.py`, `test_bridge_lifecycle.py`, `test_shortcut_win.py`).
+- `cli.py`: Unified CLI (`compile`, `export`, `serve`, `mock`, `replay-ws`, `stop`, `install-shortcut`, `uninstall-shortcut`, `shortcut-status`, `token`, `reset-schema`, `prune`, `--version`).
+- `tests/`: Offline `unittest` / `pytest`-compatible test suite (`test_mock_server.py`, `test_bridge_lifecycle.py`, `test_shortcut_win.py`, `test_prune.py`, `test_ws_capture_replay.py`).
 - `extension/`: Chrome Manifest V3 extension (`manifest.json`, `safety_guard.js`, `page_hook.js`, `content.js`, `background.js`, `popup.html`, `popup.js`, `icon.png`).
 
 ## License

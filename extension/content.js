@@ -36,6 +36,14 @@
     }
     if (m.t === 'captured') {
       try { const p = chrome.runtime.sendMessage({ __gs: 'captured', msg: m }); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+      return;
+    }
+    if (m.t === 'ws_event') {
+      try { const p = chrome.runtime.sendMessage({ __gs: 'ws_event', msg: m }); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+      return;
+    }
+    if (m.t === 'ws_frames') {
+      try { const p = chrome.runtime.sendMessage({ __gs: 'ws_frames', msg: m }); if (p && p.catch) p.catch(() => {}); } catch (_) {}
     }
   });
 

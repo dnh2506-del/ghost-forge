@@ -9,6 +9,14 @@
 
   // ---------------------------------------------------------------- constants
   const MAX_RES = 512 * 1024, MAX_REQ = 64 * 1024, MAX_REPLAY = 2 * 1024 * 1024;
+  const WS_MAX_FRAME_BYTES = 64 * 1024;
+  const WS_MAX_FRAMES_PER_SESSION = 500;
+  const WS_MAX_SESSION_BYTES = 2 * 1024 * 1024;
+  const WS_BATCH_MAX = 20;
+  const WS_BATCH_FLUSH_MS = 250;
+  const WS_SECRET_PARAM = /(token|auth|key|secret|session|passw|jwt|bearer|sig|signature|cookie|otp|csrf|xsrf)/i;
+  const WS_PLAIN_QUOTED_RE = /(["']?(?:authorization|proxy-authorization|set-cookie|cookie|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|api[_-]?key|apikey|secret|session[_-]?id|session|password|passwd|jwt|bearer|csrf|xsrf|sig|signature)["']?\s*[:=]\s*)(["'])(.*?)\2/gi;
+  const WS_PLAIN_UNQUOTED_RE = /(\b(?:authorization|proxy-authorization|set-cookie|cookie|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth|api[_-]?key|apikey|secret|session[_-]?id|password|passwd|jwt|csrf|xsrf|sig|signature)\s*[:=]\s*)([^\s\r\n,&;"'}\]]+)/gi;
   const SECRET_KEY = /(token|secret|passw|authorization|api[_-]?key|cookie|session|jwt|bearer|otp|csrf|xsrf)/i;
   const AUTH_HEADERS = new Set(['authorization', 'x-csrf-token', 'x-xsrf-token', 'csrf-token', 'x-csrftoken', 'x-api-key']);
   const TOKENISH = /(auth|token|csrf|xsrf|session|key|jwt)/i;
@@ -48,6 +56,9 @@
   const endpointHdrs = new Map();   // quickKey -> Set(header names tracked)
   const suppress = new Set();       // "METHOD url": request do chính replay phát ra
   const rate = new Map();
+  const wsSessions = new WeakMap(); // WebSocket | EventSource -> session state
+  const activeWsSessions = new Set();
+  let wsSeqCounter = 0;
 
   // ---------------------------------------------------------------- plumbing
   function post(msg) {
@@ -262,6 +273,344 @@
     return STATIC_EXT_RE.test(u.pathname || '');
   }
 
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+    if (!h) return true;
+    if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0') return true;
+    return /^127(?:\.\d{1,3}){3}$/.test(h);
+  }
+
+  function isNoiseHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (!h) return true;
+    for (let i = 0; i < TRACKER_DOMAINS.length; i++) {
+      const d = TRACKER_DOMAINS[i];
+      if (h === d || h.endsWith('.' + d)) return true;
+    }
+    return false;
+  }
+
+  function redactWsUrl(u) {
+    const c = new URL(u.href);
+    for (const k of Array.from(c.searchParams.keys())) {
+      if (WS_SECRET_PARAM.test(k) || SECRET_KEY.test(k)) c.searchParams.set(k, 'REDACTED');
+    }
+    c.hash = '';
+    return c.href;
+  }
+
+  function scrubWsPayload(text) {
+    const trimmed = text.trimStart();
+    if (trimmed && (trimmed[0] === '{' || trimmed[0] === '[')) {
+      try {
+        const obj = JSON.parse(text);
+        return { text: JSON.stringify(redact(obj)), is_json: true };
+      } catch (_) {}
+    }
+    const clean = text
+      .replace(WS_PLAIN_QUOTED_RE, '$1$2REDACTED$2')
+      .replace(WS_PLAIN_UNQUOTED_RE, '$1REDACTED');
+    return { text: clean, is_json: false };
+  }
+
+  function utf8Len(s) {
+    try { return new TextEncoder().encode(s).length; } catch (_) { return s.length; }
+  }
+
+  function bytesToBase64(u8) {
+    const CHUNK = 0x8000;
+    const parts = [];
+    for (let i = 0; i < u8.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function nowMono() {
+    try { return performance.now(); } catch (_) { return Date.now(); }
+  }
+
+  function nextWsSessionId(prefix) {
+    wsSeqCounter += 1;
+    let rand = '';
+    try { rand = Math.random().toString(36).slice(2, 8); } catch (_) { rand = 'x'; }
+    return prefix + '_' + Date.now().toString(36) + '_' + wsSeqCounter.toString(36) + '_' + rand;
+  }
+
+  function createStreamSession(protocol, u, subprotocol) {
+    const startedAt = Date.now();
+    const mono = nowMono();
+    const sess = {
+      id: nextWsSessionId(protocol),
+      protocol,
+      url: redactWsUrl(u),
+      path: u.pathname || '/',
+      subprotocol: String(subprotocol || ''),
+      startedAt,
+      lastFrameAt: mono,
+      seq: 0,
+      totalBytes: 0,
+      capped: false,
+      closed: false,
+      buf: [],
+      timer: null,
+      esEvents: new Set(),
+      blobChain: Promise.resolve(),
+      pendingBlobs: 0,
+    };
+    activeWsSessions.add(sess);
+    post({
+      t: 'ws_event',
+      event: 'open',
+      session_id: sess.id,
+      protocol: sess.protocol,
+      url: sess.url,
+      path: sess.path,
+      subprotocol: sess.subprotocol,
+      started_at: sess.startedAt,
+    });
+    return sess;
+  }
+
+  function flushStreamSession(sess) {
+    if (!sess) return;
+    if (sess.timer) { clearTimeout(sess.timer); sess.timer = null; }
+    if (!sess.buf.length) return;
+    const frames = sess.buf;
+    sess.buf = [];
+    post({
+      t: 'ws_frames',
+      session_id: sess.id,
+      protocol: sess.protocol,
+      url: sess.url,
+      path: sess.path,
+      subprotocol: sess.subprotocol,
+      started_at: sess.startedAt,
+      frames,
+    });
+  }
+
+  function closeStreamSession(sess, closeCode) {
+    if (!sess || sess.closed) return;
+    sess.closed = true;
+    const finalize = () => {
+      try {
+        flushStreamSession(sess);
+        activeWsSessions.delete(sess);
+        post({
+          t: 'ws_event',
+          event: 'close',
+          session_id: sess.id,
+          protocol: sess.protocol,
+          url: sess.url,
+          path: sess.path,
+          close_code: typeof closeCode === 'number' ? closeCode : null,
+          truncated: !!sess.capped,
+          ended_at: Date.now(),
+        });
+      } catch (_) {}
+    };
+    if (sess.pendingBlobs > 0) {
+      sess.blobChain.then(finalize, finalize);
+    } else {
+      finalize();
+    }
+  }
+
+  function pushStreamFrame(sess, frame, byteLen) {
+    if (!sess) return;
+    if (sess.capped) {
+      emitDrop('ws_capped');
+      return;
+    }
+    if (sess.seq >= WS_MAX_FRAMES_PER_SESSION || sess.totalBytes + byteLen > WS_MAX_SESSION_BYTES) {
+      sess.capped = true;
+      emitDrop('ws_capped');
+      flushStreamSession(sess);
+      return;
+    }
+    frame.seq = sess.seq++;
+    sess.totalBytes += byteLen;
+    sess.buf.push(frame);
+    if (sess.buf.length >= WS_BATCH_MAX) {
+      flushStreamSession(sess);
+    } else if (!sess.timer) {
+      sess.timer = setTimeout(() => {
+        try { flushStreamSession(sess); } catch (_) {}
+      }, WS_BATCH_FLUSH_MS);
+    }
+  }
+
+  function recordStreamFrame(sess, direction, data, eventName) {
+    if (!sess || sess.closed) return;
+    if (sess.capped) {
+      emitDrop('ws_capped');
+      return;
+    }
+
+    // 1) Text / JSON frame
+    if (typeof data === 'string') {
+      if (data.length > WS_MAX_FRAME_BYTES || utf8Len(data) > WS_MAX_FRAME_BYTES) {
+        emitDrop('too_large');
+        return;
+      }
+      const mono = nowMono();
+      const deltaMs = Math.max(0, Math.round(mono - sess.lastFrameAt));
+      sess.lastFrameAt = mono;
+      const ts = Date.now();
+      const scrubbed = scrubWsPayload(data);
+      const bytes = utf8Len(scrubbed.text);
+      if (bytes > WS_MAX_FRAME_BYTES) {
+        emitDrop('too_large');
+        return;
+      }
+      const frame = {
+        seq: 0,
+        direction,
+        delta_ms: deltaMs,
+        event_name: eventName ? String(eventName).slice(0, 128) : '',
+        is_json: !!scrubbed.is_json,
+        is_binary: false,
+        payload_text: scrubbed.text,
+        ts,
+      };
+      if (sess.pendingBlobs > 0) {
+        sess.blobChain = sess.blobChain.then(() => {
+          try { pushStreamFrame(sess, frame, bytes); } catch (_) {}
+        });
+      } else {
+        pushStreamFrame(sess, frame, bytes);
+      }
+      return;
+    }
+
+    // 2) Binary ArrayBuffer / TypedArray / DataView frame
+    const isAB = (typeof ArrayBuffer !== 'undefined') && (data instanceof ArrayBuffer);
+    const isView = (typeof ArrayBuffer !== 'undefined') && ArrayBuffer.isView && ArrayBuffer.isView(data);
+    if (isAB || isView) {
+      const u8 = isAB
+        ? new Uint8Array(data)
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (u8.byteLength > WS_MAX_FRAME_BYTES) {
+        emitDrop('too_large');
+        return;
+      }
+      const mono = nowMono();
+      const deltaMs = Math.max(0, Math.round(mono - sess.lastFrameAt));
+      sess.lastFrameAt = mono;
+      const ts = Date.now();
+      const b64 = bytesToBase64(u8);
+      const frame = {
+        seq: 0,
+        direction,
+        delta_ms: deltaMs,
+        event_name: eventName ? String(eventName).slice(0, 128) : '',
+        is_json: false,
+        is_binary: true,
+        payload_text: b64,
+        ts,
+      };
+      if (sess.pendingBlobs > 0) {
+        sess.blobChain = sess.blobChain.then(() => {
+          try { pushStreamFrame(sess, frame, u8.byteLength); } catch (_) {}
+        });
+      } else {
+        pushStreamFrame(sess, frame, u8.byteLength);
+      }
+      return;
+    }
+
+    // 3) Binary Blob frame (read asynchronously while preserving receipt delta_ms and frame order)
+    if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      if (data.size > WS_MAX_FRAME_BYTES) {
+        emitDrop('too_large');
+        return;
+      }
+      const mono = nowMono();
+      const deltaMs = Math.max(0, Math.round(mono - sess.lastFrameAt));
+      sess.lastFrameAt = mono;
+      const ts = Date.now();
+      const evName = eventName ? String(eventName).slice(0, 128) : '';
+      sess.pendingBlobs += 1;
+      sess.blobChain = sess.blobChain.then(async () => {
+        try {
+          const buf = await data.arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          if (u8.byteLength > WS_MAX_FRAME_BYTES) {
+            emitDrop('too_large');
+            return;
+          }
+          const b64 = bytesToBase64(u8);
+          pushStreamFrame(sess, {
+            seq: 0,
+            direction,
+            delta_ms: deltaMs,
+            event_name: evName,
+            is_json: false,
+            is_binary: true,
+            payload_text: b64,
+            ts,
+          }, u8.byteLength);
+        } catch (_) {
+        } finally {
+          sess.pendingBlobs = Math.max(0, sess.pendingBlobs - 1);
+        }
+      });
+    }
+  }
+
+  function attachWsTracking(sock, args) {
+    const rawUrl = (sock && typeof sock.url === 'string' && sock.url)
+      || (args && args.length ? String(args[0]) : '');
+    const u = safeURL(rawUrl);
+    if (!u) return;
+    if (u.protocol === 'http:') u.protocol = 'ws:';
+    else if (u.protocol === 'https:') u.protocol = 'wss:';
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return;
+    if (isLoopbackHost(u.hostname) || isNoiseHost(u.hostname)) return;
+    let subproto = '';
+    if (args && args.length > 1 && args[1] != null) {
+      subproto = Array.isArray(args[1]) ? args[1].join(',') : String(args[1]);
+    }
+    const proto = u.protocol === 'wss:' ? 'wss' : 'ws';
+    const sess = createStreamSession(proto, u, subproto);
+    wsSessions.set(sock, sess);
+    sock.addEventListener('open', () => {
+      try {
+        if (sock.protocol) sess.subprotocol = String(sock.protocol);
+        sess.lastFrameAt = nowMono();
+      } catch (_) {}
+    });
+    sock.addEventListener('message', (ev) => {
+      try {
+        if (cfg.sniff) recordStreamFrame(sess, 'in', ev && ev.data, '');
+      } catch (_) {}
+    });
+    sock.addEventListener('close', (ev) => {
+      try { closeStreamSession(sess, ev && ev.code); } catch (_) {}
+    });
+  }
+
+  function attachSseTracking(es, args) {
+    const rawUrl = args && args.length ? String(args[0]) : '';
+    const u = safeURL(rawUrl);
+    if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) return;
+    if (isLoopbackHost(u.hostname) || isNoiseHost(u.hostname)) return;
+    const sess = createStreamSession('sse', u, '');
+    wsSessions.set(es, sess);
+    sess.esEvents.add('message');
+    es.addEventListener('message', (ev) => {
+      try {
+        if (cfg.sniff) recordStreamFrame(sess, 'in', ev && ev.data, 'message');
+      } catch (_) {}
+    });
+    es.addEventListener('error', () => {
+      try {
+        if (es.readyState === 2) closeStreamSession(sess, null);
+      } catch (_) {}
+    });
+  }
+
   function emitDrop(reason) {
     post({ t: 'dropped', reason });
   }
@@ -424,6 +773,92 @@
     } catch (_) {}
     return nativeSend.apply(this, arguments);
   }, nativeSend);
+
+  if (typeof window.WebSocket === 'function') {
+    const NativeWS = window.WebSocket;
+    const nativeWsSend = NativeWS.prototype && NativeWS.prototype.send;
+    if (typeof nativeWsSend === 'function') {
+      NativeWS.prototype.send = disguise(function send(data) {
+        try {
+          if (cfg.sniff) {
+            const sess = wsSessions.get(this);
+            if (sess) recordStreamFrame(sess, 'out', data, '');
+          }
+        } catch (_) {}
+        return nativeWsSend.apply(this, arguments);
+      }, nativeWsSend);
+    }
+    try {
+      window.WebSocket = new Proxy(NativeWS, {
+        construct(target, args, newTarget) {
+          const sock = Reflect.construct(target, args, newTarget);
+          try { if (cfg.sniff) attachWsTracking(sock, args); } catch (_) {}
+          return sock;
+        },
+        get(target, prop) {
+          if (prop === 'toString') {
+            return function toString() { return Function.prototype.toString.call(target); };
+          }
+          return Reflect.get(target, prop, target);
+        },
+      });
+    } catch (_) {}
+  }
+
+  if (typeof window.EventSource === 'function') {
+    const NativeES = window.EventSource;
+    const nativeEsAdd = NativeES.prototype && NativeES.prototype.addEventListener;
+    const nativeEsClose = NativeES.prototype && NativeES.prototype.close;
+    if (typeof nativeEsAdd === 'function') {
+      NativeES.prototype.addEventListener = disguise(function addEventListener(type) {
+        try {
+          const sess = wsSessions.get(this);
+          const evType = typeof type === 'string' ? type : '';
+          if (sess && evType && evType !== 'open' && evType !== 'error' && !sess.esEvents.has(evType)) {
+            sess.esEvents.add(evType);
+            nativeEsAdd.call(this, evType, (ev) => {
+              try {
+                if (cfg.sniff) recordStreamFrame(sess, 'in', ev && ev.data, evType);
+              } catch (_) {}
+            });
+          }
+        } catch (_) {}
+        return nativeEsAdd.apply(this, arguments);
+      }, nativeEsAdd);
+    }
+    if (typeof nativeEsClose === 'function') {
+      NativeES.prototype.close = disguise(function close() {
+        try {
+          const sess = wsSessions.get(this);
+          if (sess) closeStreamSession(sess, 1000);
+        } catch (_) {}
+        return nativeEsClose.apply(this, arguments);
+      }, nativeEsClose);
+    }
+    try {
+      window.EventSource = new Proxy(NativeES, {
+        construct(target, args, newTarget) {
+          const es = Reflect.construct(target, args, newTarget);
+          try { if (cfg.sniff) attachSseTracking(es, args); } catch (_) {}
+          return es;
+        },
+        get(target, prop) {
+          if (prop === 'toString') {
+            return function toString() { return Function.prototype.toString.call(target); };
+          }
+          return Reflect.get(target, prop, target);
+        },
+      });
+    } catch (_) {}
+  }
+
+  try {
+    window.addEventListener('pagehide', () => {
+      try {
+        for (const sess of Array.from(activeWsSessions)) flushStreamSession(sess);
+      } catch (_) {}
+    });
+  } catch (_) {}
 
   try { window.postMessage({ __gs: 'page', msg: { t: 'hello' } }, ORIGIN); } catch (_) {}
 })();

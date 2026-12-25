@@ -16,7 +16,7 @@ let sessionUnlockPromise = null;
 
 // Thống kê bắt/bỏ gói theo tabId (chỉ RAM, tự hủy khi reload/đổi origin/đóng tab/tắt sniff/khởi động lại trình duyệt)
 const tabStats = new Map();
-const ALLOWED_DROP_REASONS = new Set(['cross_site', 'non_json', 'ignored_noise', 'too_large', 'bridge_offline', 'other_dropped']);
+const ALLOWED_DROP_REASONS = new Set(['cross_site', 'non_json', 'ignored_noise', 'too_large', 'bridge_offline', 'ws_capped', 'other_dropped']);
 const STATIC_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|m?js|map|woff2?|ttf|otf|eot|mp4|mp3|webm|avif)$/i;
 const TRACKER_DOMAINS = [
   'google-analytics.com',
@@ -39,6 +39,8 @@ const SENSITIVE_REPLAY_HEADERS = new Set(['cookie', 'authorization', 'x-api-key'
 const outbox = [];                                       // đệm nhỏ khi chưa AUTH_OK
 let tabsLock = Promise.resolve();
 let scriptsLock = Promise.resolve();
+let wsQueueLock = Promise.resolve();
+const wsSessionTabs = new Map();                         // session_id -> { tabId, origin } (bounded 200)
 
 const setStatus = (status) => { try { chrome.storage.session.set({ status }); } catch (_) {} };
 const isLoopbackWs = (s) => { if (typeof s !== 'string') return false; try { const u = new URL(s); return u.protocol === 'ws:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost'); } catch (_) { return false; } };
@@ -55,6 +57,9 @@ function createEmptyStats(origin) {
     ignored_noise: 0,
     too_large: 0,
     bridge_offline: 0,
+    ws_capped: 0,
+    ws_sessions: 0,
+    ws_frames: 0,
     other_dropped: 0,
   };
 }
@@ -76,11 +81,22 @@ function incTabStat(tabId, field, origin) {
   } else if (origin && !entry.origin) {
     entry.origin = origin;
   }
-  if (field === 'captured' || ALLOWED_DROP_REASONS.has(field)) {
+  if (field === 'captured' || field === 'ws_sessions' || field === 'ws_frames' || ALLOWED_DROP_REASONS.has(field)) {
     entry[field] = (entry[field] || 0) + 1;
   } else {
     entry.other_dropped = (entry.other_dropped || 0) + 1;
   }
+}
+function addTabStat(tabId, field, delta, origin) {
+  if (tabId == null || !delta) return;
+  let entry = tabStats.get(tabId);
+  if (!entry) {
+    entry = createEmptyStats(origin);
+    tabStats.set(tabId, entry);
+  } else if (origin && !entry.origin) {
+    entry.origin = origin;
+  }
+  entry[field] = (entry[field] || 0) + delta;
 }
 function getTabStatsSnapshot(tabId) {
   const e = tabId != null ? tabStats.get(tabId) : null;
@@ -92,6 +108,9 @@ function getTabStatsSnapshot(tabId) {
       ignored_noise: 0,
       too_large: 0,
       bridge_offline: 0,
+      ws_capped: 0,
+      ws_sessions: 0,
+      ws_frames: 0,
       other_dropped: 0,
     };
   }
@@ -102,8 +121,32 @@ function getTabStatsSnapshot(tabId) {
     ignored_noise: e.ignored_noise | 0,
     too_large: e.too_large | 0,
     bridge_offline: e.bridge_offline | 0,
+    ws_capped: e.ws_capped | 0,
+    ws_sessions: e.ws_sessions | 0,
+    ws_frames: e.ws_frames | 0,
     other_dropped: e.other_dropped | 0,
   };
+}
+
+function isLoopbackUrl(urlStr) {
+  let u;
+  try { u = new URL(urlStr); } catch (_) { return true; }
+  const h = (u.hostname || '').toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0') return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
+function isNoiseStreamUrl(urlStr) {
+  let u;
+  try { u = new URL(urlStr); } catch (_) { return true; }
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:' && u.protocol !== 'http:' && u.protocol !== 'https:') return true;
+  const host = (u.hostname || '').toLowerCase().replace(/\.$/, '');
+  for (let i = 0; i < TRACKER_DOMAINS.length; i++) {
+    const d = TRACKER_DOMAINS[i];
+    if (host === d || host.endsWith('.' + d)) return true;
+  }
+  return false;
 }
 
 function isNoiseUrl(urlStr) {
@@ -242,9 +285,39 @@ function onServerMessage(ev) {
     return;                                               // trước AUTH_OK bỏ qua mọi thứ khác
   } else if (m.type === 'CAPTURED_ACK') {
     noteAck(m);
+  } else if (m.type === 'WS_ACK') {
+    noteWsAck(m);
   } else if (m.type === 'REPLAY_FETCH') {
     handleReplay(m);
   }                                                       // PONG: không cần làm gì
+}
+
+function trackWsSessionTab(sessionId, tabId, origin) {
+  if (!sessionId || tabId == null) return;
+  if (!wsSessionTabs.has(sessionId) && wsSessionTabs.size >= 200) {
+    const oldest = wsSessionTabs.keys().next().value;
+    if (oldest !== undefined) wsSessionTabs.delete(oldest);
+  }
+  wsSessionTabs.set(sessionId, { tabId, origin });
+}
+
+function noteWsAck(m) {
+  const sid = typeof m.session_id === 'string' ? m.session_id : '';
+  const info = sid ? wsSessionTabs.get(sid) : null;
+  if (!info) return;
+  if (m.event === 'open') {
+    if (m.accepted !== false) incTabStat(info.tabId, 'ws_sessions', info.origin);
+    else incTabStat(info.tabId, 'other_dropped', info.origin);
+    return;
+  }
+  if (m.event === 'frames') {
+    if (m.accepted !== false && (m.inserted | 0) > 0) addTabStat(info.tabId, 'ws_frames', m.inserted | 0, info.origin);
+    else if (m.accepted === false) incTabStat(info.tabId, 'other_dropped', info.origin);
+    return;
+  }
+  if (m.event === 'close') {
+    wsSessionTabs.delete(sid);
+  }
 }
 
 async function noteAck(m) {
@@ -440,6 +513,7 @@ async function onCaptured(m, sender) {
   const site = c.origins[origin];
   if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return; }
   const unlocked = await ensureSessionUnlocked();
+  const userUnlocked = unlocked.has(origin);
   if (isBlockedForSession(origin, unlocked) || isBlockedForSession(targetOrigin, unlocked) || isBlockedForSession(m.url, unlocked)) {
     incTabStat(tabId, 'other_dropped', origin);
     return;
@@ -466,9 +540,114 @@ async function onCaptured(m, sender) {
     res_body: m.res_body === undefined ? null : m.res_body,
     unreplayable: !!m.unreplayable
   };
+  if (userUnlocked) out.user_unlocked = true;
   if (m.req_headers && typeof m.req_headers === 'object') out.req_headers = m.req_headers;   // chỉ header an toàn (đã lọc ở page_hook)
   const outcome = sendCapturedWS(out);
   incTabStat(tabId, outcome, origin);
+}
+
+async function validateStreamSender(m, sender) {
+  if (!sender || !sender.tab || sender.tab.id == null || sender.frameId !== 0) return null;
+  const tabId = sender.tab.id;
+  if (!m || typeof m !== 'object' || typeof m.url !== 'string' || !m.url || !sender.url) return null;
+  if (typeof m.session_id !== 'string' || !m.session_id) return null;
+  let origin; try { origin = new URL(sender.url).origin; } catch (_) { return null; }
+  const c = await getCfg();
+  const site = c.origins[origin];
+  if (!site || isExpired(site)) { if (site) disarmOrigin(origin); return null; }
+  // Hard-block loopback WS/SSE even if the page origin was session-unlocked.
+  if (isLoopbackUrl(m.url)) {
+    incTabStat(tabId, 'ignored_noise', origin);
+    return null;
+  }
+  const unlocked = await ensureSessionUnlocked();
+  if (isBlockedForSession(origin, unlocked) || isBlockedForSession(m.url, unlocked)) {
+    incTabStat(tabId, 'other_dropped', origin);
+    return null;
+  }
+  if (isNoiseStreamUrl(m.url)) {
+    incTabStat(tabId, 'ignored_noise', origin);
+    return null;
+  }
+  let targetUrl; try { targetUrl = new URL(m.url); } catch (_) { return null; }
+  const targetHttpOrigin = (targetUrl.protocol === 'wss:' ? 'https://' : targetUrl.protocol === 'ws:' ? 'http://' : targetUrl.protocol + '//') + targetUrl.host;
+  if (targetHttpOrigin !== origin) {
+    const targetSite = c.origins[targetHttpOrigin];
+    const targetArmed = !!(targetSite && !isExpired(targetSite));
+    if (!targetArmed && !isSameRegistrableSite(origin, targetUrl.href, unlocked)) {
+      incTabStat(tabId, 'cross_site', origin);
+      return null;
+    }
+  }
+  return { tabId, origin, userUnlocked: unlocked.has(origin) };
+}
+
+function enqueueWs(fn) {
+  wsQueueLock = wsQueueLock.then(fn).catch(() => {});
+  return wsQueueLock;
+}
+
+async function onWsEvent(m, sender) {
+  return enqueueWs(async () => {
+    const ctx = await validateStreamSender(m, sender);
+    if (!ctx) return;
+    const sid = String(m.session_id);
+    if (m.event === 'open') {
+      trackWsSessionTab(sid, ctx.tabId, ctx.origin);
+      const out = {
+        type: 'WS_SESSION_OPEN',
+        session_id: sid,
+        protocol: String(m.protocol || 'ws'),
+        url: String(m.url),
+        path: String(m.path || '/'),
+        subprotocol: String(m.subprotocol || ''),
+        started_at: m.started_at,
+      };
+      if (ctx.userUnlocked) out.user_unlocked = true;
+      const outcome = sendCapturedWS(out);
+      if (outcome !== 'captured') incTabStat(ctx.tabId, outcome, ctx.origin);
+      return;
+    }
+    if (m.event === 'close') {
+      trackWsSessionTab(sid, ctx.tabId, ctx.origin);
+      const out = {
+        type: 'WS_SESSION_CLOSE',
+        session_id: sid,
+        url: String(m.url),
+        close_code: m.close_code == null ? null : m.close_code,
+        truncated: !!m.truncated,
+        ended_at: m.ended_at,
+      };
+      if (ctx.userUnlocked) out.user_unlocked = true;
+      const outcome = sendCapturedWS(out);
+      if (outcome !== 'captured') {
+        incTabStat(ctx.tabId, outcome, ctx.origin);
+        wsSessionTabs.delete(sid);
+      }
+    }
+  });
+}
+
+async function onWsFrames(m, sender) {
+  return enqueueWs(async () => {
+    const ctx = await validateStreamSender(m, sender);
+    if (!ctx || !Array.isArray(m.frames) || !m.frames.length) return;
+    const sid = String(m.session_id);
+    trackWsSessionTab(sid, ctx.tabId, ctx.origin);
+    const out = {
+      type: 'WS_FRAMES',
+      session_id: sid,
+      protocol: String(m.protocol || 'ws'),
+      url: String(m.url),
+      path: String(m.path || '/'),
+      subprotocol: String(m.subprotocol || ''),
+      started_at: m.started_at,
+      frames: m.frames,
+    };
+    if (ctx.userUnlocked) out.user_unlocked = true;
+    const outcome = sendCapturedWS(out);
+    if (outcome !== 'captured') incTabStat(ctx.tabId, outcome, ctx.origin);
+  });
 }
 
 async function onDropped(reason, sender) {
@@ -497,6 +676,8 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   if (!req || !req.__gs) return;
   if (req.__gs === 'hello') { onHello(sender).then(sendResponse, () => sendResponse({ sniff: false })); return true; }
   if (req.__gs === 'captured') { onCaptured(req.msg, sender); return; }
+  if (req.__gs === 'ws_event') { onWsEvent(req.msg, sender); return; }
+  if (req.__gs === 'ws_frames') { onWsFrames(req.msg, sender); return; }
   if (req.__gs === 'dropped') { onDropped(req.reason, sender); return; }
   if (req.__gs === 'set_session_unlock') {
     setSessionUnlock(req.origin, !!req.unlocked).then(sendResponse, () => sendResponse({ ok: false, unlocked: false }));
