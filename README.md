@@ -2,7 +2,7 @@
 
 Deterministic browser API compiler, offline Auto-Mock Server, 1-Click background Bridge shortcut, schema drift guard, OpenTabs plugin exporter, and local live-replay MCP bridge.
 
-<img width="960" height="540" alt="Ghost-Forge Offline Auto-Mock Server index" src="https://github.com/user-attachments/assets/62b64486-b8d3-4ec2-83c6-ffe2ced8e0c1" />
+<img width="960" height="540" alt="ghost-forge v0.3.0 Auto-Mock Server showing domain filters, WebSocket/SSE sessions, and captured REST routes" src="https://github.com/user-attachments/assets/43f45726-7f21-4adc-8911-2e2b6c10c07e" />
 
 `ghost-forge` turns undocumented web app JSON traffic (from `.har` files or passive Chrome MV3 sniffing) into:
 1. **Live MCP tools** (`list_live_endpoints`, `inspect_endpoint`, `call_live_api`) that execute same-origin `fetch()` calls inside your open Chrome tab.
